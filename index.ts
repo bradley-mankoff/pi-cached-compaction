@@ -27,6 +27,7 @@ import {
 	comparison,
 	describeTrace,
 	formatDuration,
+	formatElapsed,
 	formatRemaining,
 	formatTokens,
 	readTraces,
@@ -183,17 +184,24 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	const startTimer = (ctx: ExtensionContext, compactAtExpiry = true) => {
 		stopTimer(ctx);
-		const readExpiry = () => (ctx.model ? cacheState(ctx.model, ctx.sessionManager.getBranch()).expiresAt : undefined);
-		const firstExpiry = readExpiry();
-		if (firstExpiry === undefined) return;
-		let expiresAt = firstExpiry;
+		const readCache = () => (ctx.model ? cacheState(ctx.model, ctx.sessionManager.getBranch()) : undefined);
+		const first = readCache();
+		if (first?.expiresAt === undefined || first.lifetime === undefined) return;
+		let expiresAt = first.expiresAt;
+		let lifetimeMs = first.lifetime.ms;
 		let shown: string | undefined;
 		let ticks = 0;
 		let attempted = !compactAtExpiry;
 		const tick = () => {
-			if (++ticks % 15 === 0 || expiresAt - Date.now() <= EXPIRY_LEAD_MS) expiresAt = readExpiry() ?? expiresAt;
+			if (++ticks % 15 === 0 || expiresAt - Date.now() <= EXPIRY_LEAD_MS) {
+				const state = readCache();
+				if (state?.expiresAt !== undefined && state.lifetime !== undefined) {
+					expiresAt = state.expiresAt;
+					lifetimeMs = state.lifetime.ms;
+				}
+			}
 			const remaining = expiresAt - Date.now();
-			const text = formatRemaining(remaining);
+			const text = config.countdown === "elapsed" ? formatElapsed(lifetimeMs - remaining, lifetimeMs) : formatRemaining(remaining);
 			if (ctx.hasUI && text !== shown) {
 				shown = text;
 				ctx.ui.setStatus(STATUS_KEY, remaining <= WARNING_MS ? ctx.ui.theme.fg(remaining > 0 ? "warning" : "dim", text) : text);

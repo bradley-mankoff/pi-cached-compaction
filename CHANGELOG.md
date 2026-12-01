@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Elapsed countdown** — Set `countdown: "elapsed"` to show how long the session has been idle against the cache's lifetime, `⏱ 12m/29m`, instead of the time left. The default stays `"remaining"`.
+
 ## [0.2.0] - 2026-10-23
 
 ### Highlights

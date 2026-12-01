@@ -133,6 +133,15 @@ export function formatRemaining(ms: number): string {
 	return `⏱ ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+// Idle time since the cache was last refreshed, over the cache's lifetime: "⏱ 12m/29m".
+// Elapsed time uses the same units as formatRemaining; the lifetime is in whole minutes from
+// 2 minutes up, so a 1760-second lifetime (29 min plus the 20-second lead) reads as "29m".
+export function formatElapsed(elapsedMs: number, lifetimeMs: number): string {
+	if (elapsedMs >= lifetimeMs) return "cache cold";
+	const clock = (seconds: number) => (seconds >= 120 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`);
+	return `⏱ ${clock(Math.max(0, Math.floor(elapsedMs / 1000)))}/${clock(Math.floor(lifetimeMs / 1000))}`;
+}
+
 export function formatTokens(count: number): string {
 	return count >= 1000 ? `${Math.round(count / 1000)}k` : String(count);
 }

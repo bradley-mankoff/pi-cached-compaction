@@ -18,6 +18,12 @@ test("settings: compacting before expiry is on by default, a byte-order mark is 
 		writeFileSync(settings, JSON.stringify({ cachedCompaction: { compactBeforeExpiryy: true } }));
 		assert.throws(loadConfig, /unknown keys: compactBeforeExpiryy/);
 		assert.equal(autoCompactionEnabled(undefined), true);
+		writeFileSync(settings, JSON.stringify({}));
+		assert.equal(loadConfig().countdown, "remaining");
+		writeFileSync(settings, JSON.stringify({ cachedCompaction: { countdown: "elapsed" } }));
+		assert.equal(loadConfig().countdown, "elapsed");
+		writeFileSync(settings, JSON.stringify({ cachedCompaction: { countdown: "up" } }));
+		assert.throws(loadConfig, /countdown .* must be "remaining" or "elapsed"/);
 		mkdirSync(join(project, ".pi"), { recursive: true });
 		writeFileSync(join(project, ".pi", "settings.json"), JSON.stringify({ compaction: { enabled: false } }));
 		assert.equal(autoCompactionEnabled(project), false);

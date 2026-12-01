@@ -7,9 +7,10 @@ export interface CachedCompactionConfig {
 	cacheRetention: "short" | "long";
 	compactBeforeExpiry: boolean;
 	minContextTokens: number;
+	countdown: "remaining" | "elapsed";
 }
 
-const DEFAULTS: CachedCompactionConfig = { cacheRetention: "long", compactBeforeExpiry: true, minContextTokens: 140_000 };
+const DEFAULTS: CachedCompactionConfig = { cacheRetention: "long", compactBeforeExpiry: true, minContextTokens: 140_000, countdown: "remaining" };
 
 const settingsPath = () => join(getAgentDir(), "settings.json");
 
@@ -26,13 +27,14 @@ export function loadConfig(): CachedCompactionConfig {
 	if (!isPlainObject(raw)) throw new Error(`cachedCompaction in ${path} must be an object`);
 	const unknown = Object.keys(raw).filter((key) => !(key in DEFAULTS));
 	if (unknown.length > 0) throw new Error(`cachedCompaction in ${path} has unknown keys: ${unknown.join(", ")}`);
-	const { cacheRetention = DEFAULTS.cacheRetention, compactBeforeExpiry = DEFAULTS.compactBeforeExpiry, minContextTokens = DEFAULTS.minContextTokens } = raw;
+	const { cacheRetention = DEFAULTS.cacheRetention, compactBeforeExpiry = DEFAULTS.compactBeforeExpiry, minContextTokens = DEFAULTS.minContextTokens, countdown = DEFAULTS.countdown } = raw;
 	if (cacheRetention !== "short" && cacheRetention !== "long") throw new Error(`cachedCompaction.cacheRetention in ${path} must be "short" or "long"`);
 	if (typeof compactBeforeExpiry !== "boolean") throw new Error(`cachedCompaction.compactBeforeExpiry in ${path} must be true or false`);
 	if (typeof minContextTokens !== "number" || !Number.isInteger(minContextTokens) || minContextTokens < 0) {
 		throw new Error(`cachedCompaction.minContextTokens in ${path} must be a whole number of tokens`);
 	}
-	return { cacheRetention, compactBeforeExpiry, minContextTokens };
+	if (countdown !== "remaining" && countdown !== "elapsed") throw new Error(`cachedCompaction.countdown in ${path} must be "remaining" or "elapsed"`);
+	return { cacheRetention, compactBeforeExpiry, minContextTokens, countdown };
 }
 
 export function autoCompactionEnabled(trustedProjectDir: string | undefined): boolean {
