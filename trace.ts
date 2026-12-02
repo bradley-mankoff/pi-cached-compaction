@@ -60,35 +60,45 @@ export interface ExpiryTrace {
 }
 
 export type TraceEvent = CompactTrace | ResultTrace | FailedTrace | ExpiryTrace;
+
 export type TraceRecord = TraceEvent & { at: string; session: string };
-const TRACE_EVENTS = new Set<string>(["compact", "result", "failed", "expiry"] satisfies TraceEvent["event"][]);
+
+const TRACE_EVENTS = new Set<string>(["compact", "result", "failed", "expiry"] satisfies Array<TraceEvent["event"]>);
 
 export function appendTrace(record: TraceRecord): void {
 	try {
-		if (statSync(TRACE_PATH).size > MAX_TRACE_BYTES) renameSync(TRACE_PATH, `${TRACE_PATH}.1`);
+		if (statSync(TRACE_PATH).size > MAX_TRACE_BYTES) {renameSync(TRACE_PATH, `${TRACE_PATH}.1`);}
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {throw error;}
 	}
+
 	appendFileSync(TRACE_PATH, `${JSON.stringify(record)}\n`);
 }
 
-export function readTraces(session: string, limit: number): TraceRecord[] {
+export function readTraces(session: string, limit: number): Array<TraceRecord> {
 	let text: string;
+
 	try {
 		text = readFileSync(TRACE_PATH, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {return [];}
+
 		throw error;
 	}
-	const records: TraceRecord[] = [];
+
+	const records: Array<TraceRecord> = [];
+
 	for (const line of text.split("\n")) {
-		if (!line) continue;
+		if (!line) {continue;}
+
 		// Skips lines cut short by a crash and events from other versions.
 		try {
 			const record = JSON.parse(line) as TraceRecord;
-			if (record.session === session && TRACE_EVENTS.has(record.event)) records.push(record);
+
+			if (record.session === session && TRACE_EVENTS.has(record.event)) {records.push(record);}
 		} catch {}
 	}
+
 	return records.slice(-limit);
 }
 
@@ -102,6 +112,7 @@ const TRIGGER_LABELS: Record<Trigger, string> = {
 function cacheShare(usage: TraceUsage): string {
 	const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
 	const pct = prompt > 0 ? Math.floor((100 * usage.cacheRead) / prompt) : 0;
+
 	return `${pct}% of ${formatTokens(prompt)} from cache, ${formatTokens(usage.output)} out`;
 }
 
@@ -111,25 +122,33 @@ function formatCost(cost: number): string {
 
 export function comparison(record: CompactTrace): { text: string; ratio: number } | undefined {
 	const { piEstimate, response } = record;
-	if (record.outcome !== "cached" || !piEstimate || !response) return undefined;
+
+	if (record.outcome !== "cached" || !piEstimate || !response) {return undefined;}
+
 	const { usage } = response;
 	const priced = piEstimate.cost > 0;
 	const ratio = priced ? usage.cost / piEstimate.cost : (usage.input + usage.cacheWrite) / piEstimate.input;
+
 	const delta =
 		ratio <= 0.95 ? `${Math.round(100 * (1 - ratio))}% less`
 		: ratio < 1.05 ? "about the same"
 		: ratio < 2 ? `${Math.round(100 * (ratio - 1))}% more`
 		: `${ratio.toFixed(1)}× as much`;
+
 	const text = priced
 		? `vs Pi's compaction: ${delta}, ${formatCost(usage.cost)} instead of ~${formatCost(piEstimate.cost)} (it sends ~${formatTokens(piEstimate.input)} tokens, none from cache)`
 		: `vs Pi's compaction: ${delta}, ${formatTokens(usage.input + usage.cacheWrite)} tokens not from cache instead of ~${formatTokens(piEstimate.input)}`;
+
 	return { text, ratio };
 }
 
 export function formatRemaining(ms: number): string {
-	if (ms <= 0) return "cache cold";
+	if (ms <= 0) {return "cache cold";}
+
 	const seconds = Math.ceil(ms / 1000);
-	if (seconds >= 120) return `⏱ ${Math.floor(seconds / 60)}m`;
+
+	if (seconds >= 120) {return `⏱ ${Math.floor(seconds / 60)}m`;}
+
 	return `⏱ ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
@@ -137,8 +156,10 @@ export function formatRemaining(ms: number): string {
 // Whole minutes only, rounded down, so the text changes once a minute instead of ticking
 // seconds; a 1760-second lifetime (29 min plus the 20-second lead) reads as "29m".
 export function formatElapsed(elapsedMs: number, lifetimeMs: number): string {
-	if (elapsedMs >= lifetimeMs) return "cache cold";
+	if (elapsedMs >= lifetimeMs) {return "cache cold";}
+
 	const minutes = (ms: number) => Math.floor(Math.max(0, ms) / 60_000);
+
 	return `⏱ ${minutes(elapsedMs)}m/${minutes(lifetimeMs)}m`;
 }
 
@@ -152,18 +173,24 @@ export function formatDuration(ms: number): string {
 
 export function describeTrace(record: TraceRecord): string {
 	const time = new Date(record.at).toLocaleTimeString([], { hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
 	switch (record.event) {
 		case "compact": {
 			const what = TRIGGER_LABELS[record.trigger];
+
 			if (record.outcome === "cached" && record.response) {
 				const { usage, seconds, summaryChars } = record.response;
+
 				return `${time} ${what}: cached, ${cacheShare(usage)}, ${seconds.toFixed(1)}s, summary ${summaryChars} chars`;
 			}
+
 			const then = record.outcome === "fallback" ? "Pi's compaction" : "cancelled";
 			const usage = record.response?.usage;
 			const spent = usage && usage.input + usage.cacheRead + usage.cacheWrite > 0 ? ` (the summary request used ${cacheShare(usage)}, ${formatCost(usage.cost)})` : "";
+
 			return `${time} ${what}: ${then}, ${record.reason}${spent}`;
 		}
+
 		case "result":
 			return record.by === "pi"
 				? `${time}   Pi's compaction saved${record.usage ? `: ${cacheShare(record.usage)}, ${formatCost(record.usage.cost)}` : ""}, summary ${record.summaryChars} chars`
@@ -177,27 +204,34 @@ export function describeTrace(record: TraceRecord): string {
 	}
 }
 
-export function traceDetails(record: CompactTrace): string[] {
-	const lines: string[] = [];
+export function traceDetails(record: CompactTrace): Array<string> {
+	const lines: Array<string> = [];
 	const { cache, lastRequest, request, response, mismatch } = record;
+
 	if (cache) {
 		const lifetime = cache.lifetimeSeconds === undefined ? "lifetime unknown" : `lifetime ${formatDuration(cache.lifetimeSeconds * 1000)} (${cache.source})`;
 		const left = cache.expiresInSeconds === undefined ? "" : `, ${formatDuration(cache.expiresInSeconds * 1000)} left`;
 		lines.push(`cache: ${lifetime}${left}`);
 	}
+
 	if (lastRequest) {
 		const sent = lastRequest.promptTokens ? `, ${formatTokens(lastRequest.promptTokens)} prompt tokens` : "";
 		lines.push(`last request: ${formatDuration(lastRequest.secondsAgo * 1000)} ago, ${lastRequest.messages} messages${sent}, ${lastRequest.newMessages} new since`);
 	}
+
 	if (request) {
 		const extras = [
 			request.sharedPrefix ? "shared 12h prefix" : "",
 			request.toolChoiceNone ? "tool_choice none" : "",
 			request.bridgeFork ? "Claude Code fork" : "",
 		].filter(Boolean);
+
 		lines.push(`request: thinking ${request.thinking}${extras.map((extra) => `, ${extra}`).join("")}`);
 	}
-	if (response?.error) lines.push(`error: ${response.error}`);
-	if (mismatch?.captured !== undefined) lines.push(`last request had: ${mismatch.captured}`, `summary request had: ${mismatch.rebuilt ?? "(nothing)"}`);
+
+	if (response?.error) {lines.push(`error: ${response.error}`);}
+
+	if (mismatch?.captured !== undefined) {lines.push(`last request had: ${mismatch.captured}`, `summary request had: ${mismatch.rebuilt ?? "(nothing)"}`);}
+
 	return lines;
 }

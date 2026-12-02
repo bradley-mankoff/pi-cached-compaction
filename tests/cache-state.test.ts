@@ -5,30 +5,35 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { cacheState } from "../cache-state.ts";
 
 const claude = { provider: "anthropic", id: "claude", api: "anthropic-messages" } as Model<Api>;
+
 const reply = (id: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
 	({
 		type: "message",
 		id,
 		parentId: null,
 		timestamp: "",
-		message: { role: "assistant", content: [], timestamp, stopReason, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, ...usage } },
-	}) as unknown as SessionEntry;
+		message: { role: "assistant", content: [], api: "anthropic-messages", provider: "anthropic", model: "claude", timestamp, stopReason, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, ...usage } },
+	}) as SessionEntry;
+
 const compaction = { type: "compaction", id: "c", parentId: null, timestamp: "" } as SessionEntry;
+
+const lifetime = (model: Model<Api>, entries: Array<SessionEntry>) => cacheState(model, entries).lifetime;
+
+const kimiLifetime = (model: Model<Api>) => cacheState(model, [reply("a", 1, { cacheRead: 500 })]).lifetime;
 
 test("the cache expires a lifetime after the latest cached request or cache-warming refresh, and resets at compaction", () => {
 	const declared = { ...claude, promptCache: { short: 300, long: 300 } } as Model<Api>;
 	const warm = { type: "usage", id: "w", parentId: null, timestamp: new Date(200_000).toISOString(), kind: "cache_warm" } as SessionEntry;
-	const cached = reply("a", 1_000, { cacheRead: 500 });
+	const cached = reply("a", 1000, { cacheRead: 500 });
 
 	assert.deepEqual(cacheState(declared, [cached]), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: true, expiresAt: 301_000, replied: true });
 	assert.equal(cacheState(declared, [cached, warm]).expiresAt, 500_000);
-	assert.deepEqual(cacheState(declared, [reply("a", 1_000, {})]), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: false, expiresAt: undefined, replied: true });
-	assert.equal(cacheState(declared, [cached, reply("b", 9_000, {}, "error")]).expiresAt, 301_000);
+	assert.deepEqual(cacheState(declared, [reply("a", 1000, {})]), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: false, expiresAt: undefined, replied: true });
+	assert.equal(cacheState(declared, [cached, reply("b", 9000, {}, "error")]).expiresAt, 301_000);
 	assert.deepEqual(cacheState(declared, [cached, compaction]), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: false, expiresAt: undefined, replied: false });
 });
 
 test("the lifetime is the tier the latest write reported, the model's figure for that tier, or OpenAI's minimum", () => {
-	const lifetime = (model: Model<Api>, entries: SessionEntry[]) => cacheState(model, entries).lifetime;
 	const long = reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 });
 
 	assert.deepEqual(lifetime(claude, [long]), { ms: 3_600_000, source: "reported by the provider" });
@@ -44,19 +49,19 @@ test("the lifetime is the tier the latest write reported, the model's figure for
 });
 
 test("Kimi K3 on Moonshot's API caches for 5 minutes, or 1 hour when Pi asks for the longer cache", () => {
-	const lifetime = (model: object) => cacheState(model as Model<Api>, [reply("a", 1, { cacheRead: 500 })]).lifetime;
-	const kimi = { provider: "moonshotai", id: "kimi-k3", api: "openai-completions", baseUrl: "https://api.moonshot.ai/v1" };
+	const kimi = { provider: "moonshotai", id: "kimi-k3", api: "openai-completions", baseUrl: "https://api.moonshot.ai/v1" } as Model<Api>;
 	const before = process.env.PI_CACHE_RETENTION;
+
 	try {
 		delete process.env.PI_CACHE_RETENTION;
-		assert.deepEqual(lifetime(kimi), { ms: 300_000, source: "Kimi's default" });
+		assert.deepEqual(kimiLifetime(kimi), { ms: 300_000, source: "Kimi's default" });
 		process.env.PI_CACHE_RETENTION = "long";
-		assert.deepEqual(lifetime(kimi), { ms: 3_600_000, source: "Kimi's 1-hour option" });
-		assert.deepEqual(lifetime({ ...kimi, compat: { supportsLongCacheRetention: false } }), { ms: 300_000, source: "Kimi's default" });
-		assert.equal(lifetime({ ...kimi, id: "kimi-k2.6" }), undefined);
-		assert.equal(lifetime({ ...kimi, provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" }), undefined);
+		assert.deepEqual(kimiLifetime(kimi), { ms: 3_600_000, source: "Kimi's 1-hour option" });
+		assert.deepEqual(kimiLifetime({ ...kimi, compat: { supportsLongCacheRetention: false } }), { ms: 300_000, source: "Kimi's default" });
+		assert.equal(kimiLifetime({ ...kimi, id: "kimi-k2.6" }), undefined);
+		assert.equal(kimiLifetime({ ...kimi, provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" }), undefined);
 	} finally {
-		if (before === undefined) delete process.env.PI_CACHE_RETENTION;
-		else process.env.PI_CACHE_RETENTION = before;
+		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
+		else {process.env.PI_CACHE_RETENTION = before;}
 	}
 });

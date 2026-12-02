@@ -2,46 +2,21 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { calculateCost, contentText, type Api, type AssistantMessage, type Model, type Usage } from "@earendil-works/pi-ai";
-import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { calculateCost, contentText } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
+import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, type CacheState } from "./cache-state.ts";
-import {
-	checkpointSummary,
-	isPlainObject,
-	keptStart,
-	messageArrayKey,
-	piCompactionInput,
-	summaryInstruction,
-	summaryPayload,
-	trailingMessages,
-	withKimiLongCache,
-	withSharedPrefixCache,
-	type CachedPrefix,
-	type Payload,
-	type PrefixMismatch,
-} from "./cached-request.ts";
+import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot } from "./cache-state.ts";
+import type { CacheState } from "./cache-state.ts";
+import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, piCompactionInput, summaryInstruction, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "./cached-request.ts";
+import type { CachedPrefix, Payload, PrefixMismatch } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
-import {
-	appendTrace,
-	comparison,
-	describeTrace,
-	formatDuration,
-	formatElapsed,
-	formatRemaining,
-	formatTokens,
-	readTraces,
-	TRACE_PATH_LABEL,
-	traceDetails,
-	type CompactTrace,
-	type TraceEvent,
-	type TraceRecord,
-	type TraceUsage,
-	type Trigger,
-} from "./trace.ts";
+import { appendTrace, comparison, describeTrace, formatDuration, formatElapsed, formatRemaining, formatTokens, readTraces, TRACE_PATH_LABEL, traceDetails } from "./trace.ts";
+import type { CompactTrace, TraceEvent, TraceRecord, TraceUsage, Trigger } from "./trace.ts";
 
 interface CapturedRequest {
-	transcript: AgentMessage[];
+	transcript: Array<AgentMessage>;
 	payload?: Payload;
 	model: Model<Api>;
 	at: number;
@@ -50,7 +25,7 @@ interface CapturedRequest {
 interface CachedPath {
 	request: CapturedRequest;
 	prefix?: CachedPrefix;
-	trailing: AgentMessage[];
+	trailing: Array<AgentMessage>;
 	cache: CacheState;
 }
 
@@ -70,7 +45,8 @@ function isOpenAiResponses(model: Model<Api>): boolean {
 }
 
 function sharedPrefixKey(model: Model<Api>, cwd: string): string | undefined {
-	if (!hasExplicitPromptCache(model) || process.env.PI_CACHE_RETENTION !== "long") return undefined;
+	if (!hasExplicitPromptCache(model) || process.env.PI_CACHE_RETENTION !== "long") {return undefined;}
+
 	return `pi-${createHash("sha256").update(cwd).digest("hex").slice(0, 40)}`;
 }
 
@@ -80,8 +56,11 @@ function traceUsage(usage: Usage): TraceUsage {
 
 function applyRetention(preferLong: boolean, interactive: boolean): void {
 	const current = process.env.PI_CACHE_RETENTION;
-	if (current !== undefined && process.env[RETENTION_MARKER] !== current) return;
+
+	if (current !== undefined && process.env[RETENTION_MARKER] !== current) {return;}
+
 	const host = globalThis as Record<symbol, unknown>;
+
 	if (preferLong && interactive) {
 		process.env.PI_CACHE_RETENTION = process.env[RETENTION_MARKER] = "long";
 		host[INTERACTIVE_OWNER] = true;
@@ -95,7 +74,7 @@ function applyRetention(preferLong: boolean, interactive: boolean): void {
 export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
 
-	let pendingTranscript: AgentMessage[] | undefined;
+	let pendingTranscript: Array<AgentMessage> | undefined;
 	let captured: CapturedRequest | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
 	let expiryCompaction = false;
@@ -105,41 +84,54 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	const trace = <E extends TraceEvent>(ctx: ExtensionContext, event: E) => {
 		const record = { ...event, at: new Date().toISOString(), session: ctx.sessionManager.getSessionId() };
+
 		try {
 			appendTrace(record);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			if (ctx.hasUI && message !== traceError) ctx.ui.notify(`pi-cached-compaction could not write ${TRACE_PATH_LABEL}: ${message}`, "warning");
+
+			if (ctx.hasUI && message !== traceError) {ctx.ui.notify(`pi-cached-compaction could not write ${TRACE_PATH_LABEL}: ${message}`, "warning");}
+
 			traceError = message;
 		}
+
 		return record;
 	};
 
-	pi.registerEntryRenderer<{ records: TraceRecord[] }>(CARD_TYPE, (entry, { expanded }, theme) => {
+	pi.registerEntryRenderer<{ records: Array<TraceRecord> }>(CARD_TYPE, (entry, { expanded }, theme) => {
 		const records = entry.data?.records;
-		if (!records?.length) return undefined;
+
+		if (!records?.length) {return undefined;}
+
 		const lines = [`${theme.fg("accent", "cached compaction")}${expanded ? "" : `  ${theme.fg("muted", "(")}${keyHint("app.tools.expand", "for details")}${theme.fg("muted", ")")}`}`];
+
 		for (const record of records) {
 			const line = describeTrace(record);
 			const missed = record.event === "failed" || (record.event === "compact" && (record.outcome !== "cached" || record.response?.usage.cacheRead === 0));
 			lines.push(missed ? theme.fg("warning", line) : line);
 			const versus = record.event === "compact" ? comparison(record) : undefined;
+
 			if (versus) {
 				const text = `         ${versus.text}`;
 				lines.push(versus.ratio <= 0.95 ? theme.fg("success", text) : versus.ratio >= 1.05 ? theme.fg("warning", text) : text);
 			}
-			if (expanded && record.event === "compact") lines.push(...traceDetails(record).map((detail) => theme.fg("dim", `         ${detail}`)));
+
+			if (expanded && record.event === "compact") {lines.push(...traceDetails(record).map((detail) => theme.fg("dim", `         ${detail}`)));}
 		}
-		if (expanded) lines.push(theme.fg("dim", `log: ${TRACE_PATH_LABEL}`));
+
+		if (expanded) {lines.push(theme.fg("dim", `log: ${TRACE_PATH_LABEL}`));}
+
 		return new Text(lines.join("\n"), 1, 0);
 	});
-	const showCard = (records: TraceRecord[]) => pi.appendEntry<{ records: TraceRecord[] }>(CARD_TYPE, { records });
+	const showCard = (records: Array<TraceRecord>) => pi.appendEntry<{ records: Array<TraceRecord> }>(CARD_TYPE, { records });
 
 	const stopTimer = (ctx: ExtensionContext) => {
 		clearInterval(ticker);
 		ticker = undefined;
-		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
+
+		if (ctx.hasUI) {ctx.ui.setStatus(STATUS_KEY, undefined);}
 	};
+
 	const forget = (ctx: ExtensionContext) => {
 		pendingTranscript = undefined;
 		captured = undefined;
@@ -147,37 +139,49 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	};
 
 	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number) => {
-		if (!config.compactBeforeExpiry) return;
+		if (!config.compactBeforeExpiry) {return;}
+
 		const secondsLeft = Math.ceil(remainingMs / 1000);
 		const contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
 		const skip = (reason: string) => trace(ctx, { event: "expiry", action: "skip", reason, secondsLeft, contextTokens });
 		let compactionOn: boolean;
+
 		try {
 			compactionOn = autoCompactionEnabled(ctx.isProjectTrusted() ? ctx.cwd : undefined);
 		} catch (error) {
 			return skip(`Pi's settings could not be read: ${error instanceof Error ? error.message : String(error)}`);
 		}
-		if (!compactionOn) return skip("automatic compaction is off in Pi's settings");
-		if (!ctx.isIdle() || ctx.hasPendingMessages()) return skip("Pi is busy or has queued messages");
-		if (contextTokens === undefined) return skip("the context size is unknown");
+
+		if (!compactionOn) {return skip("automatic compaction is off in Pi's settings");}
+
+		if (!ctx.isIdle() || ctx.hasPendingMessages()) {return skip("Pi is busy or has queued messages");}
+
+		if (contextTokens === undefined) {return skip("the context size is unknown");}
+
 		if (contextTokens < config.minContextTokens) {
 			return skip(`the context holds ${formatTokens(contextTokens)} tokens, under minContextTokens (${formatTokens(config.minContextTokens)})`);
 		}
+
 		const check = checkCachedPath(ctx.sessionManager.getBranch(), ctx.model);
-		if ("reason" in check) return skip(check.reason);
+
+		if ("reason" in check) {return skip(check.reason);}
+
 		trace(ctx, { event: "expiry", action: "compact", secondsLeft, contextTokens });
 		expiryCompaction = true;
 		stopTimer(ctx);
+
 		if (ctx.hasUI) {
 			ctx.ui.notify(`Prompt cache expires in ${secondsLeft}s with ${formatTokens(contextTokens)} tokens of context. Compacting now, while the cache is warm.`, "info");
 		}
+
 		ctx.compact({
 			onComplete: () => {
 				expiryCompaction = false;
 			},
 			onError: () => {
 				expiryCompaction = false;
-				if (ctx.isIdle()) startTimer(ctx, false);
+
+				if (ctx.isIdle()) {startTimer(ctx, false);}
 			},
 		});
 	};
@@ -186,26 +190,33 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		stopTimer(ctx);
 		const readCache = () => (ctx.model ? cacheState(ctx.model, ctx.sessionManager.getBranch()) : undefined);
 		const first = readCache();
-		if (first?.expiresAt === undefined || first.lifetime === undefined) return;
+
+		if (first?.expiresAt === undefined || first.lifetime === undefined) {return;}
+
 		let expiresAt = first.expiresAt;
 		let lifetimeMs = first.lifetime.ms;
 		let shown: string | undefined;
 		let ticks = 0;
 		let attempted = !compactAtExpiry;
+
 		const tick = () => {
 			if (++ticks % 15 === 0 || expiresAt - Date.now() <= EXPIRY_LEAD_MS) {
 				const state = readCache();
+
 				if (state?.expiresAt !== undefined && state.lifetime !== undefined) {
 					expiresAt = state.expiresAt;
 					lifetimeMs = state.lifetime.ms;
 				}
 			}
+
 			const remaining = expiresAt - Date.now();
 			const text = config.countdown === "elapsed" ? formatElapsed(lifetimeMs - remaining, lifetimeMs) : formatRemaining(remaining);
+
 			if (ctx.hasUI && text !== shown) {
 				shown = text;
 				ctx.ui.setStatus(STATUS_KEY, remaining <= WARNING_MS ? ctx.ui.theme.fg(remaining > 0 ? "warning" : "dim", text) : text);
 			}
+
 			if (remaining <= 0) {
 				clearInterval(ticker);
 				ticker = undefined;
@@ -214,6 +225,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				compactBeforeExpiry(ctx, remaining);
 			}
 		};
+
 		ticker = setInterval(tick, 1000);
 		ticker.unref();
 		tick();
@@ -225,17 +237,23 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	pi.on("before_provider_request", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
-		if (!ctx.model || !isPlainObject(event.payload)) return;
+
+		if (!ctx.model || !isPlainObject(event.payload)) {return;}
+
 		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd);
 		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
-		if (isKimiOnMoonshot(ctx.model)) payload = withKimiLongCache(payload);
-		if (transcript) captured = { transcript, payload, model: ctx.model, at: Date.now() };
+
+		if (isKimiOnMoonshot(ctx.model)) {payload = withKimiLongCache(payload);}
+
+		if (transcript) {captured = { transcript, payload, model: ctx.model, at: Date.now() };}
+
 		return payload === event.payload ? undefined : payload;
 	});
 	pi.on("message_start", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
-		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now() };
+
+		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) {captured = { transcript, model: ctx.model, at: Date.now() };}
 	});
 	pi.on("session_start", (_event, ctx) => {
 		applyRetention(config.cacheRetention === "long", ctx.hasUI);
@@ -245,6 +263,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	pi.on("agent_settled", (_event, ctx) => startTimer(ctx));
 	pi.on("session_compact", (event, ctx) => {
 		const entry = event.compactionEntry;
+
 		const result = trace(ctx, {
 			event: "result",
 			trigger: compactionTrigger ?? event.reason,
@@ -254,6 +273,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			usage: entry.usage ? traceUsage(entry.usage) : undefined,
 			summaryChars: entry.summary.length,
 		});
+
 		// Pi redraws the chat after this handler returns; appending now would put the card above the summary.
 		const records = decision ? [decision, result] : [result];
 		setTimeout(() => showCard(records), 0);
@@ -263,7 +283,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	});
 	pi.on("session_compact_failed", (event, ctx) => {
 		const failed = trace(ctx, { event: "failed", trigger: compactionTrigger ?? event.reason, aborted: event.aborted, error: event.errorMessage });
-		if (decision) showCard(decision.outcome === "cancelled" && event.aborted ? [decision] : [decision, failed]);
+
+		if (decision) {showCard(decision.outcome === "cancelled" && event.aborted ? [decision] : [decision, failed]);}
+
 		decision = undefined;
 		compactionTrigger = undefined;
 	});
@@ -274,21 +296,33 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", (_event, ctx) => stopTimer(ctx));
 
-	const checkCachedPath = (entries: SessionEntry[], model: Model<Api> | undefined): CachedPath | { reason: string } => {
+	const checkCachedPath = (entries: Array<SessionEntry>, model: Model<Api> | undefined): CachedPath | { reason: string } => {
 		const request = captured;
-		if (!request) return { reason: "no request since the session started or compacted, or since the model or branch changed" };
-		if (model?.provider !== request.model.provider || model.id !== request.model.id) return { reason: "the model changed since the last request" };
+
+		if (!request) {return { reason: "no request since the session started or compacted, or since the model or branch changed" };}
+
+		if (model?.provider !== request.model.provider || model.id !== request.model.id) {return { reason: "the model changed since the last request" };}
+
 		let prefix: CachedPrefix | undefined;
+
 		if (request.payload) {
 			const key = messageArrayKey(request.payload);
-			if (!key) return { reason: `${request.model.api} requests are not supported` };
+
+			if (!key) {return { reason: `${request.model.api} requests are not supported` };}
+
 			prefix = { payload: request.payload, key };
 		}
+
 		const trailing = trailingMessages(entries, request.transcript);
-		if ("reason" in trailing) return { reason: `the conversation changed since the last request: ${trailing.reason}` };
+
+		if ("reason" in trailing) {return { reason: `the conversation changed since the last request: ${trailing.reason}` };}
+
 		const cache = cacheState(request.model, entries);
-		if (!cache.cached) return { reason: "the last request did not use the prompt cache" };
-		if (cache.expiresAt !== undefined && Date.now() >= cache.expiresAt) return { reason: "the prompt cache has expired" };
+
+		if (!cache.cached) {return { reason: "the last request did not use the prompt cache" };}
+
+		if (cache.expiresAt !== undefined && Date.now() >= cache.expiresAt) {return { reason: "the prompt cache has expired" };}
+
 		return { request, prefix, trailing: trailing.messages, cache };
 	};
 
@@ -297,6 +331,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const trigger: Trigger = fromExpiry ? "expiry" : event.reason;
 		compactionTrigger = trigger;
 		const { preparation } = event;
+
 		const record: CompactTrace = {
 			event: "compact",
 			trigger,
@@ -306,14 +341,20 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			cwd: ctx.cwd,
 			sessionFile: ctx.sessionManager.getSessionFile(),
 		};
+
 		const fallBack = (reason: string, mismatch?: PrefixMismatch) => {
 			const diff = mismatch?.captured === undefined ? undefined : { captured: mismatch.captured, rebuilt: mismatch.rebuilt };
 			decision = trace(ctx, { ...record, outcome: fromExpiry ? "cancelled" : "fallback", reason, mismatch: diff });
+
 			return fromExpiry ? { cancel: true } : undefined;
 		};
-		if (event.reason === "overflow") return fallBack("the last request overflowed the context window");
+
+		if (event.reason === "overflow") {return fallBack("the last request overflowed the context window");}
+
 		const check = checkCachedPath(event.branchEntries, ctx.model);
-		if ("reason" in check) return fallBack(check.reason);
+
+		if ("reason" in check) {return fallBack(check.reason);}
+
 		const { request, prefix, trailing, cache } = check;
 		const lastUsage = getLastAssistantUsage(event.branchEntries);
 		record.lastRequest = {
@@ -329,7 +370,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		};
 
 		const kept = keptStart(event.branchEntries, preparation.firstKeptEntryId, [...request.transcript, ...trailing]);
-		if (!kept) return fallBack("no kept message in the request has text to mark where the summary ends");
+
+		if (!kept) {return fallBack("no kept message in the request has text to mark where the summary ends");}
+
 		const instruction: AgentMessage = {
 			role: "user",
 			content: [{ type: "text", text: summaryInstruction(kept, event.customInstructions) }],
@@ -347,6 +390,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const started = Date.now();
 		const sent = [...request.transcript, ...trailing, instruction];
 		let response: AssistantMessage;
+
 		try {
 			response = await ctx.modelRegistry
 				.streamSimple(request.model, { messages: convertToLlm(sent) }, {
@@ -360,10 +404,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 						onPayload: (params: unknown) => {
 							const built = summaryPayload(params, prefix, sharedKey, cacheNeutral);
 							requestInfo.sharedPrefix = built.sharedPrefix;
+
 							if ("reason" in built) {
 								mismatch = built;
 								throw new Error(PREFIX_MISMATCH);
 							}
+
 							return built.payload;
 						},
 					}
@@ -373,8 +419,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		} catch (error) {
 			return fallBack(`the summary request failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
+
 		// A bridge query that called a tool waits for the result until aborted.
-		if (response.stopReason === "toolUse") controller.abort();
+		if (response.stopReason === "toolUse") {controller.abort();}
+
 		const summary = contentText(response.content).trim();
 		record.response = {
 			stopReason: response.stopReason,
@@ -386,21 +434,29 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		if (response.stopReason === "aborted") {
 			decision = trace(ctx, { ...record, outcome: "cancelled", reason: "the compaction was aborted" });
+
 			return { cancel: true };
 		}
-		if (mismatch) return fallBack(mismatch.reason, mismatch);
-		if (response.stopReason === "error") return fallBack(response.errorMessage ?? "the summary request failed");
-		if (response.stopReason === "length") return fallBack("the summary hit the output limit");
-		if (response.stopReason === "toolUse") return fallBack("the model called a tool instead of writing the summary");
-		if (!summary) return fallBack("the model returned no summary text");
+
+		if (mismatch) {return fallBack(mismatch.reason, mismatch);}
+
+		if (response.stopReason === "error") {return fallBack(response.errorMessage ?? "the summary request failed");}
+
+		if (response.stopReason === "length") {return fallBack("the summary hit the output limit");}
+
+		if (response.stopReason === "toolUse") {return fallBack("the model called a tool instead of writing the summary");}
+
+		if (!summary) {return fallBack("the model returned no summary text");}
 
 		const checkpoint = checkpointSummary(summary, preparation.fileOps, getLatestCompactionEntry(event.branchEntries)?.details);
 		const promptTokens = response.usage.input + response.usage.cacheRead + response.usage.cacheWrite;
+
 		if (promptTokens > 0) {
 			const piInput = piCompactionInput(preparation, sent, promptTokens);
 			const piUsage: Usage = { ...response.usage, input: piInput, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, cost: { ...response.usage.cost } };
 			record.piEstimate = { input: piInput, cost: calculateCost(request.model, piUsage).total };
 		}
+
 		decision = trace(ctx, record);
 
 		return {
@@ -419,50 +475,71 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const flagless = ctx.modelRegistry.getAll().filter((m) => m.provider === "opencode-go" && m.api === "openai-responses" &&
 				!("supportsExplicitPromptCacheMode" in (m.compat ?? {})) && hasExplicitPromptCache(ctx.modelRegistry.find("openai", m.id) ?? m)).map((m) => m.id);
+
 			if (args.trim() === "cache-flag") {
-				if (flagless.length === 0) return ctx.ui.notify("Every opencode-go model that supports OpenAI's cache options already has the flag.", "info");
+				if (flagless.length === 0) {return ctx.ui.notify("Every opencode-go model that supports OpenAI's cache options already has the flag.", "info");}
+
 				const path = join(getAgentDir(), "models.json");
 				let file;
+
 				try {
 					file = JSON.parse(existsSync(path) ? readFileSync(path, "utf8") : "{}");
 				} catch {
 					return ctx.ui.notify(`${path} has comments or isn't valid JSON, so add the flag by hand as the README shows.`, "error");
 				}
+
 				const overrides = ((file.providers ??= {})["opencode-go"] ??= {}).modelOverrides ??= {};
-				for (const id of flagless) ((overrides[id] ??= {}).compat ??= {}).supportsExplicitPromptCacheMode = true;
+
+				for (const id of flagless) {((overrides[id] ??= {}).compat ??= {}).supportsExplicitPromptCacheMode = true;}
+
 				writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
 				await ctx.modelRegistry.refresh({ providers: ["opencode-go"], allowNetwork: false });
 				// setModel resets the thinking level.
 				const current = ctx.model?.provider === "opencode-go" && flagless.includes(ctx.model.id) ? ctx.modelRegistry.find("opencode-go", ctx.model.id) : undefined;
 				const level = pi.getThinkingLevel();
-				if (current && (await pi.setModel(current))) pi.setThinkingLevel(level);
+
+				if (current && (await pi.setModel(current))) {pi.setThinkingLevel(level);}
+
 				return ctx.ui.notify(`Turned on OpenAI's cache options in ${path} for opencode-go/${flagless.join(", opencode-go/")}.`, "info");
 			}
+
 			const entries = ctx.sessionManager.getBranch();
 			const model = ctx.model;
 			const state = model && cacheState(model, entries);
 			let cache = "lifetime unknown, so no countdown";
-			if (model?.provider === "opencode-go" && flagless.includes(model.id)) cache += "; run /cached-compaction cache-flag to get one";
+
+			if (model?.provider === "opencode-go" && flagless.includes(model.id)) {cache += "; run /cached-compaction cache-flag to get one";}
+
 			if (state?.lifetime) {
 				let left = state.replied ? "the last request did not use the prompt cache" : "no request since the session started or compacted";
-				if (state.expiresAt !== undefined) left = state.expiresAt > Date.now() ? `${formatRemaining(state.expiresAt - Date.now())} left` : "expired";
+
+				if (state.expiresAt !== undefined) {left = state.expiresAt > Date.now() ? `${formatRemaining(state.expiresAt - Date.now())} left` : "expired";}
+
 				cache = `${left} (lifetime ${formatDuration(state.lifetime.ms)}, ${state.lifetime.source})`;
 			}
+
 			const check = checkCachedPath(entries, model);
+
 			const next = "reason" in check
 				? `Pi's compaction, because ${check.reason}`
 				: `cached path; last request ${formatDuration(Date.now() - check.request.at)} ago with ${check.request.transcript.length} messages, ${check.trailing.length} since. The request prefix is checked when it runs.`;
-			let log: string[];
+
+			let log: Array<string>;
+
 			try {
 				const records = readTraces(ctx.sessionManager.getSessionId(), 12);
+
 				const lines = records.flatMap((record) => {
 					const versus = record.event === "compact" ? comparison(record) : undefined;
+
 					return versus ? [describeTrace(record), `         ${versus.text}`] : [describeTrace(record)];
 				});
+
 				log = records.length > 0 ? ["This session:", ...lines] : ["Nothing logged for this session yet."];
 			} catch (error) {
 				log = [`Could not read the log: ${error instanceof Error ? error.message : String(error)}`];
 			}
+
 			ctx.ui.notify(
 				[
 					`pi-cached-compaction · ${model ? `${model.provider}/${model.id}` : "no model"}`,

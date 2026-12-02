@@ -10,9 +10,10 @@ test("settings: compacting before expiry is on by default, a byte-order mark is 
 	const settings = join(dir, "settings.json");
 	const project = join(dir, "project");
 	process.env.PI_CODING_AGENT_DIR = dir;
+
 	try {
 		assert.equal(loadConfig().compactBeforeExpiry, true);
-		writeFileSync(settings, String.fromCharCode(0xfeff) + JSON.stringify({ cachedCompaction: { compactBeforeExpiry: false }, compaction: { enabled: false } }));
+		writeFileSync(settings, String.fromCharCode(0xfe_ff) + JSON.stringify({ cachedCompaction: { compactBeforeExpiry: false }, compaction: { enabled: false } }));
 		assert.equal(loadConfig().compactBeforeExpiry, false);
 		assert.equal(autoCompactionEnabled(undefined), false);
 		writeFileSync(settings, JSON.stringify({ cachedCompaction: { compactBeforeExpiryy: true } }));
