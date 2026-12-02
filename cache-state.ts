@@ -7,19 +7,19 @@ const OPENAI_MIN_LIFETIME_SECONDS = 1800;
 const KIMI_TTL_SECONDS = { short: 300, long: 3600 } as const;
 
 interface ExplicitPromptCacheCompat {
-	supportsExplicitPromptCacheMode: unknown;
+	supportsExplicitPromptCacheMode: boolean;
 }
 
 interface LongCacheRetentionCompat {
-	supportsLongCacheRetention: unknown;
+	supportsLongCacheRetention: boolean;
 }
 
 function isExplicitPromptCacheCompat(value: unknown): value is ExplicitPromptCacheCompat {
-	return isPlainObject(value) && value.supportsExplicitPromptCacheMode !== undefined;
+	return isPlainObject(value) && typeof value.supportsExplicitPromptCacheMode === "boolean";
 }
 
 function isLongCacheRetentionCompat(value: unknown): value is LongCacheRetentionCompat {
-	return isPlainObject(value) && value.supportsLongCacheRetention !== undefined;
+	return isPlainObject(value) && typeof value.supportsLongCacheRetention === "boolean";
 }
 
 export function hasExplicitPromptCache(model: Model<Api>): boolean {

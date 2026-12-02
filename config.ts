@@ -66,9 +66,9 @@ export function loadConfig(): CachedCompactionConfig {
 
 	if (!isPlainObject(raw)) {throw new Error(`cachedCompaction in ${path} must be an object`);}
 
-	const unknown = Object.keys(raw).filter((key) => !(key in DEFAULTS));
+	const unknownKeys = Object.keys(raw).filter((key) => !(key in DEFAULTS));
 
-	if (unknown.length > 0) {throw new Error(`cachedCompaction in ${path} has unknown keys: ${unknown.join(", ")}`);}
+	if (unknownKeys.length > 0) {throw new Error(`cachedCompaction in ${path} has unknown keys: ${unknownKeys.join(", ")}`);}
 
 	const { cacheRetention = DEFAULTS.cacheRetention, compactBeforeExpiry = DEFAULTS.compactBeforeExpiry, minContextTokens = DEFAULTS.minContextTokens, countdown = DEFAULTS.countdown } = raw;
 
