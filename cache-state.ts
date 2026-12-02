@@ -1,12 +1,29 @@
-import type { Api, Model, OpenAICompletionsCompat, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { isPlainObject } from "./cached-request.ts";
 
 const REPORTED_TIER_SECONDS = { short: 300, long: 3600 } as const;
 const OPENAI_MIN_LIFETIME_SECONDS = 1800;
 const KIMI_TTL_SECONDS = { short: 300, long: 3600 } as const;
 
+interface ExplicitPromptCacheCompat {
+	supportsExplicitPromptCacheMode: unknown;
+}
+
+interface LongCacheRetentionCompat {
+	supportsLongCacheRetention: unknown;
+}
+
+function isExplicitPromptCacheCompat(value: unknown): value is ExplicitPromptCacheCompat {
+	return isPlainObject(value) && value.supportsExplicitPromptCacheMode !== undefined;
+}
+
+function isLongCacheRetentionCompat(value: unknown): value is LongCacheRetentionCompat {
+	return isPlainObject(value) && value.supportsLongCacheRetention !== undefined;
+}
+
 export function hasExplicitPromptCache(model: Model<Api>): boolean {
-	return model.api === "openai-responses" && (model.compat as OpenAIResponsesCompat | undefined)?.supportsExplicitPromptCacheMode === true;
+	return model.api === "openai-responses" && isExplicitPromptCacheCompat(model.compat) && model.compat.supportsExplicitPromptCacheMode === true;
 }
 
 export function isKimiOnMoonshot(model: Model<Api>): boolean {
@@ -51,7 +68,7 @@ export function cacheState(model: Model<Api>, entries: Array<SessionEntry>): Cac
 	else if (reported) {lifetime = { ms: REPORTED_TIER_SECONDS[reported] * 1000, source: "reported by the provider" };}
 	else if (hasExplicitPromptCache(model)) {lifetime = { ms: OPENAI_MIN_LIFETIME_SECONDS * 1000, source: "OpenAI's minimum" };}
 	else if (isKimiOnMoonshot(model)) {
-		const long = process.env.PI_CACHE_RETENTION === "long" && (model.compat as OpenAICompletionsCompat | undefined)?.supportsLongCacheRetention !== false;
+		const long = process.env.PI_CACHE_RETENTION === "long" && (!isLongCacheRetentionCompat(model.compat) || model.compat.supportsLongCacheRetention !== false);
 		lifetime = { ms: KIMI_TTL_SECONDS[long ? "long" : "short"] * 1000, source: long ? "Kimi's 1-hour option" : "Kimi's default" };
 	}
 
