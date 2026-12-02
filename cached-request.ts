@@ -9,15 +9,23 @@ const MESSAGE_ARRAY_KEYS = ["messages", "input"] as const;
 const OUTPUT_LIMIT_KEYS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens"]);
 const PI_PROMPT_CHARS = 1200;
 
-export type Payload = Record<string, unknown>;
+export interface Payload {
+	[key: string]: PayloadValue;
+}
+
+export type PayloadValue = string | number | boolean | null | undefined | Array<PayloadValue> | Payload;
 
 export interface CachedPrefix {
 	payload: Payload;
 	key: string;
 }
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Payload {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+	return typeof value === "string";
 }
 
 export function messageArrayKey(payload: Payload): string | undefined {
@@ -65,9 +73,9 @@ export function trailingMessages(entries: Array<SessionEntry>, transcript: Array
 	return { messages };
 }
 
-function canonical(value: unknown): string {
+function canonical(value: PayloadValue): string {
 	// Pi moves the cache breakpoint to the newest message on every request.
-	return JSON.stringify(value, (key, field) => (key === "cache_control" ? undefined : field)) ?? "undefined";
+	return JSON.stringify(value, (key: string, field: PayloadValue) => (key === "cache_control" ? undefined : field)) ?? "undefined";
 }
 
 export interface PrefixMismatch {
@@ -95,10 +103,10 @@ function prefixMismatch(captured: Payload, rebuilt: Payload, key: string, cacheN
 		if (was !== now) {return difference(`request field "${field}" differs`, was, now);}
 	}
 
-	const before = captured[key] as Array<unknown>;
+	const before = captured[key];
 	const after = rebuilt[key];
 
-	if (!Array.isArray(after)) {return { reason: `request has no "${key}" array` };}
+	if (!Array.isArray(before) || !Array.isArray(after)) {return { reason: `request has no "${key}" array` };}
 
 	let end = before.length;
 
@@ -116,38 +124,36 @@ function prefixMismatch(captured: Payload, rebuilt: Payload, key: string, cacheN
 	return undefined;
 }
 
-function isTrailingEffort(item: unknown): boolean {
+function isTrailingEffort(item: unknown): item is Payload {
 	return isPlainObject(item) && (item.role === "system" || item.type === "configuration_update");
 }
 
-export function withSharedPrefixCache(payload: Payload, cacheKey: string): Payload {
+export function withSharedPrefixCache(payload: Payload, cacheKey: string) {
 	const input = payload.input;
 
-	if (typeof payload.prompt_cache_key !== "string" || !isPlainObject(payload.prompt_cache_options) || !Array.isArray(input)) {return payload;}
+	if (!isString(payload.prompt_cache_key) || !isPlainObject(payload.prompt_cache_options) || !Array.isArray(input)) {return payload;}
 
 	const [first, ...rest] = input;
 
-	if (!isPlainObject(first) || first.role !== "developer" || typeof first.content !== "string") {return payload;}
+	if (!isPlainObject(first) || first.role !== "developer" || !isString(first.content)) {return payload;}
 
 	const content = [{ type: "input_text", text: first.content, prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } }];
 
 	return { ...payload, prompt_cache_key: cacheKey, input: [{ ...first, content }, ...rest] };
 }
 
-export function withKimiLongCache(payload: Payload): Payload {
+export function withKimiLongCache(payload: Payload) {
 	if (payload.prompt_cache_retention !== "24h" || "prompt_cache_options" in payload) {return payload;}
 
 	return { ...payload, prompt_cache_options: { mode: "implicit", ttl: "1h" } };
 }
 
 export function summaryPayload(
-	params: unknown,
+	params: Payload,
 	prefix: CachedPrefix,
 	sharedKey: string | undefined,
 	cacheNeutral: ReadonlySet<string>,
 ): { sharedPrefix: boolean } & ({ payload: Payload } | PrefixMismatch) {
-	if (!isPlainObject(params)) {return { reason: "the provider payload is not an object", sharedPrefix: false };}
-
 	const shared = sharedKey ? withSharedPrefixCache(params, sharedKey) : params;
 	const sharedPrefix = shared !== params;
 	const missing = Object.keys(prefix.payload).filter((field) => !(field in shared));
@@ -253,13 +259,16 @@ Use this EXACT format:
 Keep each section concise. Preserve exact file paths, function names, and error messages. Reply with the summary only, and stop it right before the message that begins with the <kept-start> text.${focus}`;
 }
 
+function requestChars(messages: Array<AgentMessage>): number {
+	return serializeConversation(convertToLlm(messages)).length + PI_PROMPT_CHARS;
+}
+
 // Pi's chars/4 estimate is scaled by how the provider counted the summary request's messages.
 export function piCompactionInput(
 	{ messagesToSummarize, turnPrefixMessages, isSplitTurn, previousSummary }: SessionBeforeCompactEvent["preparation"],
 	sent: Array<AgentMessage>,
 	sentTokens: number,
 ): number {
-	const requestChars = (messages: Array<AgentMessage>) => serializeConversation(convertToLlm(messages)).length + PI_PROMPT_CHARS;
 	const splitTurn = isSplitTurn && turnPrefixMessages.length > 0;
 	let chars = splitTurn ? requestChars(turnPrefixMessages) : 0;
 
@@ -270,18 +279,22 @@ export function piCompactionInput(
 	return Math.ceil((chars / 4) * (sentTokens / estimated));
 }
 
+export interface CheckpointDetails {
+	readFiles?: PayloadValue;
+	modifiedFiles?: PayloadValue;
+}
+
+function addStringFiles(target: Set<string>, value: PayloadValue): void {
+	if (Array.isArray(value)) {for (const file of value) {if (isString(file)) {target.add(file);}}}
+}
+
 // Pi carries file lists forward only from its own compactions, so this merges the previous `details`.
-export function checkpointSummary(text: string, fileOps: FileOperations, previousDetails: unknown): { summary: string; readFiles: Array<string>; modifiedFiles: Array<string> } {
+export function checkpointSummary(text: string, fileOps: FileOperations, previousDetails: CheckpointDetails | undefined) {
 	const read = new Set(fileOps.read);
 	const modified = new Set([...fileOps.written, ...fileOps.edited]);
 
-	if (isPlainObject(previousDetails)) {
-		const { readFiles, modifiedFiles } = previousDetails;
-
-		if (Array.isArray(readFiles)) {for (const file of readFiles) {if (typeof file === "string") {read.add(file);}}}
-
-		if (Array.isArray(modifiedFiles)) {for (const file of modifiedFiles) {if (typeof file === "string") {modified.add(file);}}}
-	}
+	addStringFiles(read, previousDetails?.readFiles);
+	addStringFiles(modified, previousDetails?.modifiedFiles);
 
 	const readFiles = [...read].filter((file) => !modified.has(file)).sort();
 	const modifiedFiles = [...modified].sort();
