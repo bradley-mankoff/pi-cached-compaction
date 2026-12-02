@@ -273,11 +273,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
 
-		const candidate = ctx.model;
+		const model = ctx.model;
 
-		if (!isChatModel(candidate) || !isPlainObject(event.payload)) {return;}
+		if (!isChatModel(model) || !isPlainObject(event.payload)) {return;}
 
-		const model = candidate;
 		const sharedKey = sharedPrefixKey(model, ctx.cwd);
 		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
 
