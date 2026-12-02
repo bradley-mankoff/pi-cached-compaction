@@ -27,13 +27,13 @@ test("the card compares a cached compaction with Pi's: by cost when the model ha
 test("formatElapsed shows idle time over the cache lifetime, then cache cold", async () => {
 	const { formatElapsed } = await import("../trace.ts");
 	const lifetime = 1760_000; // 29 min plus the 20-second lead
-	assert.equal(formatElapsed(0, lifetime), "⏱ 0:00/29m");
-	assert.equal(formatElapsed(45_400, lifetime), "⏱ 0:45/29m");
+	assert.equal(formatElapsed(0, lifetime), "⏱ 0m/29m");
+	assert.equal(formatElapsed(59_999, lifetime), "⏱ 0m/29m");
+	assert.equal(formatElapsed(60_000, lifetime), "⏱ 1m/29m");
 	assert.equal(formatElapsed(12 * 60_000 + 30_000, lifetime), "⏱ 12m/29m");
 	assert.equal(formatElapsed(29 * 60_000, lifetime), "⏱ 29m/29m");
 	assert.equal(formatElapsed(lifetime, lifetime), "cache cold");
 	assert.equal(formatElapsed(3600_000, 3600_000), "cache cold");
 	assert.equal(formatElapsed(58 * 60_000, 3500_000), "⏱ 58m/58m");
-	assert.equal(formatElapsed(-500, 300_000), "⏱ 0:00/5m");
-	assert.equal(formatElapsed(10_000, 90_000), "⏱ 0:10/1:30");
+	assert.equal(formatElapsed(-500, 300_000), "⏱ 0m/5m");
 });
