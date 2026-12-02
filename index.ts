@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { calculateCost, contentText } from "@earendil-works/pi-ai";
-import type { Api, AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, ModelsSimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -27,6 +27,34 @@ interface CachedPath {
 	prefix?: CachedPrefix;
 	trailing: Array<AgentMessage>;
 	cache: CacheState;
+}
+
+interface GlobalRetentionHost {
+	[key: symbol]: boolean | undefined;
+}
+
+function isChatModel(model: unknown): model is Model<Api> {
+	return isPlainObject(model) && typeof model.api === "string" && (model.type === undefined || model.type === "chat");
+}
+
+interface ModelsFileCompat {
+	supportsExplicitPromptCacheMode?: boolean;
+}
+
+interface ModelsFileOverride {
+	compat?: ModelsFileCompat;
+}
+
+interface ModelsFileProvider {
+	modelOverrides?: Record<string, ModelsFileOverride>;
+}
+
+interface ModelsFile {
+	providers?: Record<string, ModelsFileProvider>;
+}
+
+function isModelsFile(value: unknown): value is ModelsFile {
+	return isPlainObject(value);
 }
 
 const STATUS_KEY = "cached-compaction";
@@ -59,7 +87,8 @@ function applyRetention(preferLong: boolean, interactive: boolean): void {
 
 	if (current !== undefined && process.env[RETENTION_MARKER] !== current) {return;}
 
-	const host = globalThis as Record<symbol, unknown>;
+	// SAFETY: globalThis is the shared host object; a symbol key isolates our boolean flag from other properties.
+	const host = globalThis as GlobalRetentionHost;
 
 	if (preferLong && interactive) {
 		process.env.PI_CACHE_RETENTION = process.env[RETENTION_MARKER] = "long";
@@ -162,7 +191,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			return skip(`the context holds ${formatTokens(contextTokens)} tokens, under minContextTokens (${formatTokens(config.minContextTokens)})`);
 		}
 
-		const check = checkCachedPath(ctx.sessionManager.getBranch(), ctx.model);
+		const check = checkCachedPath(ctx.sessionManager.getBranch(), isChatModel(ctx.model) ? ctx.model : undefined);
 
 		if ("reason" in check) {return skip(check.reason);}
 
@@ -188,7 +217,13 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	const startTimer = (ctx: ExtensionContext, compactAtExpiry = true) => {
 		stopTimer(ctx);
-		const readCache = () => (ctx.model ? cacheState(ctx.model, ctx.sessionManager.getBranch()) : undefined);
+
+		const readCache = () => {
+			const model = ctx.model;
+
+			return isChatModel(model) ? cacheState(model, ctx.sessionManager.getBranch()) : undefined;
+		};
+
 		const first = readCache();
 
 		if (first?.expiresAt === undefined || first.lifetime === undefined) {return;}
@@ -238,22 +273,25 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
 
-		if (!ctx.model || !isPlainObject(event.payload)) {return;}
+		const model = ctx.model;
 
-		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd);
+		if (!isChatModel(model) || !isPlainObject(event.payload)) {return;}
+
+		const sharedKey = sharedPrefixKey(model, ctx.cwd);
 		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
 
-		if (isKimiOnMoonshot(ctx.model)) {payload = withKimiLongCache(payload);}
+		if (isKimiOnMoonshot(model)) {payload = withKimiLongCache(payload);}
 
-		if (transcript) {captured = { transcript, payload, model: ctx.model, at: Date.now() };}
+		if (transcript) {captured = { transcript, payload, model, at: Date.now() };}
 
 		return payload === event.payload ? undefined : payload;
 	});
 	pi.on("message_start", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
+		const candidate = ctx.model;
 
-		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) {captured = { transcript, model: ctx.model, at: Date.now() };}
+		if (transcript && event.message.role === "assistant" && isChatModel(candidate) && candidate.api === BRIDGE_API) {captured = { transcript, model: candidate, at: Date.now() };}
 	});
 	pi.on("session_start", (_event, ctx) => {
 		applyRetention(config.cacheRetention === "long", ctx.hasUI);
@@ -391,35 +429,40 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const sent = [...request.transcript, ...trailing, instruction];
 		let response: AssistantMessage;
 
+		const streamOptions: ModelsSimpleStreamOptions = {
+			reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+			maxTokens: Math.min(Math.floor(0.8 * preparation.settings.reserveTokens), request.model.maxTokens > 0 ? request.model.maxTokens : Infinity),
+			sessionId: ctx.sessionManager.getSessionId(),
+			signal: AbortSignal.any([event.signal, controller.signal]),
+		};
+
+		if (disableTools) {streamOptions.toolChoice = "none";}
+
+		if (prefix) {
+			streamOptions.onPayload = (params) => {
+				if (!isPlainObject(params)) {
+					mismatch = { reason: "the provider payload is not an object" };
+					throw new Error(PREFIX_MISMATCH);
+				}
+
+				const built = summaryPayload(params, prefix, sharedKey, cacheNeutral);
+				requestInfo.sharedPrefix = built.sharedPrefix;
+
+				if ("reason" in built) {
+					mismatch = built;
+					throw new Error(PREFIX_MISMATCH);
+				}
+
+				return built.payload;
+			};
+		} else {
+			streamOptions.headers = { [FORK_REQUEST_HEADER]: "1" };
+			streamOptions.cacheRetention = "none";
+		}
+
 		try {
 			response = await ctx.modelRegistry
-				.streamSimple(request.model, { messages: convertToLlm(sent) }, {
-				reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
-				maxTokens: Math.min(Math.floor(0.8 * preparation.settings.reserveTokens), request.model.maxTokens > 0 ? request.model.maxTokens : Infinity),
-				sessionId: ctx.sessionManager.getSessionId(),
-				signal: AbortSignal.any([event.signal, controller.signal]),
-				...(disableTools ? { toolChoice: "none" as const } : {}),
-				...(prefix
-					? {
-						onPayload: (params: unknown) => {
-							if (!isPlainObject(params)) {
-								mismatch = { reason: "the provider payload is not an object" };
-								throw new Error(PREFIX_MISMATCH);
-							}
-
-							const built = summaryPayload(params, prefix, sharedKey, cacheNeutral);
-							requestInfo.sharedPrefix = built.sharedPrefix;
-
-							if ("reason" in built) {
-								mismatch = built;
-								throw new Error(PREFIX_MISMATCH);
-							}
-
-							return built.payload;
-						},
-					}
-					: { headers: { [FORK_REQUEST_HEADER]: "1" }, cacheRetention: "none" as const }),
-				})
+				.streamSimple(request.model, { messages: convertToLlm(sent) }, streamOptions)
 				.result();
 		} catch (error) {
 			return fallBack(`the summary request failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -486,17 +529,27 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				if (flagless.length === 0) {return ctx.ui.notify("Every opencode-go model that supports OpenAI's cache options already has the flag.", "info");}
 
 				const path = join(getAgentDir(), "models.json");
-				let file;
+				let file: ModelsFile;
 
 				try {
-					file = JSON.parse(existsSync(path) ? readFileSync(path, "utf8") : "{}");
+					const parsed: unknown = JSON.parse(existsSync(path) ? readFileSync(path, "utf8") : "{}");
+
+					if (!isModelsFile(parsed)) {
+						return ctx.ui.notify(`${path} has comments or isn't valid JSON, so add the flag by hand as the README shows.`, "error");
+					}
+
+					file = parsed;
 				} catch {
 					return ctx.ui.notify(`${path} has comments or isn't valid JSON, so add the flag by hand as the README shows.`, "error");
 				}
 
 				const overrides = ((file.providers ??= {})["opencode-go"] ??= {}).modelOverrides ??= {};
 
-				for (const id of flagless) {((overrides[id] ??= {}).compat ??= {}).supportsExplicitPromptCacheMode = true;}
+				for (const id of flagless) {
+					const override = (overrides[id] ??= {});
+					const compat = (override.compat ??= {});
+					compat.supportsExplicitPromptCacheMode = true;
+				}
 
 				writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
 				await ctx.modelRegistry.refresh({ providers: ["opencode-go"], allowNetwork: false });
@@ -511,7 +564,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 			const entries = ctx.sessionManager.getBranch();
 			const model = ctx.model;
-			const state = model && cacheState(model, entries);
+			const chatModel = isChatModel(model) ? model : undefined;
+			const state = chatModel && cacheState(chatModel, entries);
 			let cache = "lifetime unknown, so no countdown";
 
 			if (model?.provider === "opencode-go" && flagless.includes(model.id)) {cache += "; run /cached-compaction cache-flag to get one";}
@@ -524,7 +578,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				cache = `${left} (lifetime ${formatDuration(state.lifetime.ms)}, ${state.lifetime.source})`;
 			}
 
-			const check = checkCachedPath(entries, model);
+			const check = checkCachedPath(entries, chatModel);
 
 			const next = "reason" in check
 				? `Pi's compaction, because ${check.reason}`
