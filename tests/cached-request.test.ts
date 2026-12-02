@@ -9,6 +9,14 @@ const entry = (id: string, message: AgentMessage) => ({ type: "message", id, par
 const none = new Set<string>();
 const reason = (result: ReturnType<typeof summaryPayload>) => ("reason" in result ? result.reason : undefined);
 
+const notice = (id: string, text: string, at: string) =>
+	({ type: "custom_message", id, parentId: null, timestamp: at, customType: "subagent-notify", content: text, display: true }) as SessionEntry;
+
+const call = (timestamp: number) =>
+	({ role: "assistant", content: [{ type: "thinking", thinking: "..." }, { type: "toolCall", id: `t${timestamp}`, name: "bash", arguments: { command: "ls" } }], timestamp }) as AgentMessage;
+
+const compaction = (at: number) => ({ type: "compaction", id: `c${at}`, parentId: null, timestamp: new Date(at).toISOString(), summary: "s", firstKeptEntryId: "a", tokensBefore: 1 }) as SessionEntry;
+
 test("a summary request that only appends turns and moves the cache breakpoint is sent as Pi built it", () => {
 	const captured = {
 		model: "m",
@@ -19,6 +27,7 @@ test("a summary request that only appends turns and moves the cache breakpoint i
 			{ role: "system", content: [], output_config: { effort: "high" } },
 		],
 	};
+
 	const rebuilt = {
 		...captured,
 		max_tokens: 90,
@@ -28,6 +37,7 @@ test("a summary request that only appends turns and moves the cache breakpoint i
 			{ role: "user", content: [{ type: "text", text: "summarize", cache_control: { type: "ephemeral" } }] },
 		],
 	};
+
 	assert.deepEqual(summaryPayload(rebuilt, { payload: captured, key: "messages" }, undefined, none), { payload: rebuilt, sharedPrefix: false });
 });
 
@@ -47,17 +57,17 @@ test("a changed message or request field is reported with the text around the ch
 test("trailing messages are the branch entries after the captured transcript", () => {
 	const prompt = user("fix the bug", 1);
 	const reply = { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: 2 } as AgentMessage;
+
 	const entries = [
 		entry("a", prompt),
 		{ type: "label", id: "l", parentId: "a", timestamp: "", targetId: "a", label: "x" } as SessionEntry,
 		entry("b", reply),
 	];
+
 	assert.deepEqual(trailingMessages(entries, [prompt]), { messages: [reply] });
 });
 
 test("extension messages after the captured request are trailing, and one that ended it is found by its content and stamp", () => {
-	const notice = (id: string, text: string, at: string) =>
-		({ type: "custom_message", id, parentId: null, timestamp: at, customType: "subagent-notify", content: text, display: true }) as SessionEntry;
 	const reply = { role: "assistant", content: [{ type: "text", text: "noted" }], timestamp: Date.parse("2026-10-21T10:00:06.000Z") } as AgentMessage;
 	const entries = [entry("u", user("go", 1)), notice("c1", "run done", "2026-10-21T10:00:05.000Z"), entry("a", reply), notice("c2", "run done", "2026-10-21T10:00:09.000Z")];
 	const sent = { role: "custom", customType: "subagent-notify", content: "run done", display: true, timestamp: Date.parse("2026-10-21T10:00:04.000Z") } as AgentMessage;
@@ -93,13 +103,12 @@ test("a GPT summary request gets the project's 12-hour prefix before it is compa
 });
 
 test("the kept start is the first kept message the request carries, with tool calls quoted and repeats counted from the end", () => {
-	const call = (timestamp: number) =>
-		({ role: "assistant", content: [{ type: "thinking", thinking: "..." }, { type: "toolCall", id: `t${timestamp}`, name: "bash", arguments: { command: "ls" } }], timestamp }) as AgentMessage;
 	const entries = [
 		{ type: "thinking_level_change", id: "k", parentId: null, timestamp: "", thinkingLevel: "high" } as SessionEntry,
 		{ ...entry("a1", call(1)), parentId: "k" } as SessionEntry,
 		{ ...entry("a2", call(2)), parentId: "a1" } as SessionEntry,
 	];
+
 	assert.deepEqual(keptStart(entries, "k", [user("start", 0), call(1), call(2)]), { text: '[tool call: bash {"command":"ls"}]', fromEnd: 2, count: 2 });
 	const hidden = { role: "bashExecution", command: "git status", output: "", exitCode: 0, cancelled: false, truncated: false, excludeFromContext: true, timestamp: 4 } as AgentMessage;
 	const afterHidden = [entry("b", hidden), { ...entry("n", user("next", 5)), parentId: "b" } as SessionEntry];
@@ -120,20 +129,21 @@ test("a field the provider keeps out of the cached prefix may differ only when n
 
 test("a branch that no longer contains the captured transcript is rejected", () => {
 	assert.deepEqual(trailingMessages([entry("a", user("other branch", 5))], [user("fix the bug", 1)]), { reason: "its last message is no longer on this branch" });
+
 	const withSummary = [
 		entry("a", user("fix the bug", 1)),
 		{ type: "branch_summary", id: "s", parentId: "a", timestamp: "", summary: "...", fromId: "x" } as SessionEntry,
 	];
+
 	assert.deepEqual(trailingMessages(withSummary, [user("fix the bug", 1)]), { reason: "a branch_summary entry came after it" });
 });
 
 test("a compaction entry the captured request already summarizes does not end the trailing messages", () => {
 	const toolResult = user("tool output", 2);
-	const call = { role: "assistant", content: [{ type: "text", text: "edit" }], timestamp: 4 } as AgentMessage;
-	const compaction = (at: number) => ({ type: "compaction", id: `c${at}`, parentId: null, timestamp: new Date(at).toISOString(), summary: "s", firstKeptEntryId: "a", tokensBefore: 1 }) as SessionEntry;
-	const entries = [entry("a", user("fix the bug", 1)), entry("b", toolResult), compaction(3), entry("d", call)];
+	const edit = { role: "assistant", content: [{ type: "text", text: "edit" }], timestamp: 4 } as AgentMessage;
+	const entries = [entry("a", user("fix the bug", 1)), entry("b", toolResult), compaction(3), entry("d", edit)];
 	const summary = { role: "compactionSummary", summary: "s", tokensBefore: 1, timestamp: 3 } as AgentMessage;
-	assert.deepEqual(trailingMessages(entries, [summary, user("fix the bug", 1), toolResult]), { messages: [call] });
+	assert.deepEqual(trailingMessages(entries, [summary, user("fix the bug", 1), toolResult]), { messages: [edit] });
 	assert.deepEqual(trailingMessages(entries, [user("fix the bug", 1), toolResult]), { reason: "a compaction entry came after it" });
 });
 
