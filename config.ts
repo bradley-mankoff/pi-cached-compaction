@@ -14,12 +14,48 @@ const DEFAULTS: CachedCompactionConfig = { cacheRetention: "long", compactBefore
 
 const settingsPath = () => join(getAgentDir(), "settings.json");
 
-function readSettings(path: string): Record<string, unknown> {
+interface SettingsFile {
+	cachedCompaction?: unknown;
+	compaction?: unknown;
+}
+
+interface CompactionSetting {
+	enabled?: unknown;
+}
+
+function isSettingsFile(value: unknown): value is SettingsFile {
+	return isPlainObject(value);
+}
+
+function isCompactionSetting(value: unknown): value is CompactionSetting {
+	return isPlainObject(value);
+}
+
+function isBoolean(value: unknown): value is boolean {
+	return typeof value === "boolean";
+}
+
+function isNumber(value: unknown): value is number {
+	return typeof value === "number";
+}
+
+function readSettings(path: string): SettingsFile {
 	if (!existsSync(path)) {return {};}
 
 	const text = readFileSync(path, "utf8");
+	const parsed: unknown = JSON.parse(text.charCodeAt(0) === 0xfe_ff ? text.slice(1) : text);
 
-	return JSON.parse(text.charCodeAt(0) === 0xfe_ff ? text.slice(1) : text);
+	if (!isSettingsFile(parsed)) {return {};}
+
+	return parsed;
+}
+
+function compactionSetting(path: string): CompactionSetting | undefined {
+	const setting = readSettings(path).compaction;
+
+	if (!isCompactionSetting(setting)) {return undefined;}
+
+	return setting;
 }
 
 export function loadConfig(): CachedCompactionConfig {
@@ -30,17 +66,17 @@ export function loadConfig(): CachedCompactionConfig {
 
 	if (!isPlainObject(raw)) {throw new Error(`cachedCompaction in ${path} must be an object`);}
 
-	const unknown = Object.keys(raw).filter((key) => !(key in DEFAULTS));
+	const unknownKeys = Object.keys(raw).filter((key) => !(key in DEFAULTS));
 
-	if (unknown.length > 0) {throw new Error(`cachedCompaction in ${path} has unknown keys: ${unknown.join(", ")}`);}
+	if (unknownKeys.length > 0) {throw new Error(`cachedCompaction in ${path} has unknown keys: ${unknownKeys.join(", ")}`);}
 
 	const { cacheRetention = DEFAULTS.cacheRetention, compactBeforeExpiry = DEFAULTS.compactBeforeExpiry, minContextTokens = DEFAULTS.minContextTokens, countdown = DEFAULTS.countdown } = raw;
 
 	if (cacheRetention !== "short" && cacheRetention !== "long") {throw new Error(`cachedCompaction.cacheRetention in ${path} must be "short" or "long"`);}
 
-	if (typeof compactBeforeExpiry !== "boolean") {throw new Error(`cachedCompaction.compactBeforeExpiry in ${path} must be true or false`);}
+	if (!isBoolean(compactBeforeExpiry)) {throw new Error(`cachedCompaction.compactBeforeExpiry in ${path} must be true or false`);}
 
-	if (typeof minContextTokens !== "number" || !Number.isInteger(minContextTokens) || minContextTokens < 0) {
+	if (!isNumber(minContextTokens) || !Number.isInteger(minContextTokens) || minContextTokens < 0) {
 		throw new Error(`cachedCompaction.minContextTokens in ${path} must be a whole number of tokens`);
 	}
 
@@ -50,8 +86,7 @@ export function loadConfig(): CachedCompactionConfig {
 }
 
 export function autoCompactionEnabled(trustedProjectDir: string | undefined): boolean {
-	const enabled = (path: string) => (readSettings(path).compaction as { enabled?: unknown } | undefined)?.enabled;
-	const project = trustedProjectDir === undefined ? undefined : enabled(join(trustedProjectDir, CONFIG_DIR_NAME, "settings.json"));
+	const project = trustedProjectDir === undefined ? undefined : compactionSetting(join(trustedProjectDir, CONFIG_DIR_NAME, "settings.json"))?.enabled;
 
-	return (project ?? enabled(settingsPath())) !== false;
+	return (project ?? compactionSetting(settingsPath())?.enabled) !== false;
 }

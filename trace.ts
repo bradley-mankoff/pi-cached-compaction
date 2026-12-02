@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { isPlainObject } from "./cached-request.ts";
 
 const TRACE_PATH = join(getAgentDir(), "cached-compaction.jsonl");
 export const TRACE_PATH_LABEL = TRACE_PATH.startsWith(homedir()) ? `~${TRACE_PATH.slice(homedir().length)}` : TRACE_PATH;
@@ -65,11 +66,19 @@ export type TraceRecord = TraceEvent & { at: string; session: string };
 
 const TRACE_EVENTS = new Set<string>(["compact", "result", "failed", "expiry"] satisfies Array<TraceEvent["event"]>);
 
+function isErrnoException(value: unknown): value is NodeJS.ErrnoException {
+	return isPlainObject(value) && typeof value.code === "string";
+}
+
+function isTraceRecord(value: unknown): value is TraceRecord {
+	return isPlainObject(value) && typeof value.session === "string" && typeof value.event === "string" && TRACE_EVENTS.has(value.event);
+}
+
 export function appendTrace(record: TraceRecord): void {
 	try {
 		if (statSync(TRACE_PATH).size > MAX_TRACE_BYTES) {renameSync(TRACE_PATH, `${TRACE_PATH}.1`);}
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {throw error;}
+		if (!isErrnoException(error) || error.code !== "ENOENT") {throw error;}
 	}
 
 	appendFileSync(TRACE_PATH, `${JSON.stringify(record)}\n`);
@@ -81,7 +90,7 @@ export function readTraces(session: string, limit: number): Array<TraceRecord> {
 	try {
 		text = readFileSync(TRACE_PATH, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {return [];}
+		if (isErrnoException(error) && error.code === "ENOENT") {return [];}
 
 		throw error;
 	}
@@ -91,12 +100,13 @@ export function readTraces(session: string, limit: number): Array<TraceRecord> {
 	for (const line of text.split("\n")) {
 		if (!line) {continue;}
 
-		// Skips lines cut short by a crash and events from other versions.
 		try {
-			const record = JSON.parse(line) as TraceRecord;
+			const parsed: unknown = JSON.parse(line);
 
-			if (record.session === session && TRACE_EVENTS.has(record.event)) {records.push(record);}
-		} catch {}
+			if (isTraceRecord(parsed) && parsed.session === session) {records.push(parsed);}
+		} catch {
+			// Skips lines cut short by a crash and events from other versions.
+		}
 	}
 
 	return records.slice(-limit);
@@ -155,12 +165,14 @@ export function formatRemaining(ms: number): string {
 // Idle time since the cache was last refreshed, over the cache's lifetime: "⏱ 12m/29m".
 // Whole minutes only, rounded down, so the text changes once a minute instead of ticking
 // seconds; a 1760-second lifetime (29 min plus the 20-second lead) reads as "29m".
+function wholeMinutes(ms: number): number {
+	return Math.floor(Math.max(0, ms) / 60_000);
+}
+
 export function formatElapsed(elapsedMs: number, lifetimeMs: number): string {
 	if (elapsedMs >= lifetimeMs) {return "cache cold";}
 
-	const minutes = (ms: number) => Math.floor(Math.max(0, ms) / 60_000);
-
-	return `⏱ ${minutes(elapsedMs)}m/${minutes(lifetimeMs)}m`;
+	return `⏱ ${wholeMinutes(elapsedMs)}m/${wholeMinutes(lifetimeMs)}m`;
 }
 
 export function formatTokens(count: number): string {
