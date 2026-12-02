@@ -204,7 +204,14 @@ test("previous file lists that are not string arrays are ignored", () => {
 
 	assert.deepEqual(checkpoint.readFiles, ["a.ts"]);
 	assert.deepEqual(checkpoint.modifiedFiles, ["old.txt"]);
-	assert.deepEqual(checkpointSummary("notes", fileOps, undefined).readFiles, ["a.ts"]);
+});
+
+test("missing previous details leave the file lists alone", () => {
+	const fileOps = { read: new Set(["a.ts"]), written: new Set<string>(), edited: new Set<string>() };
+	const checkpoint = checkpointSummary("notes", fileOps, undefined);
+
+	assert.deepEqual(checkpoint.readFiles, ["a.ts"]);
+	assert.deepEqual(checkpoint.modifiedFiles, []);
 });
 
 test("a previous file list with mixed entries keeps its valid strings", () => {

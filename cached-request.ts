@@ -28,10 +28,6 @@ function isString(value: unknown): value is string {
 	return typeof value === "string";
 }
 
-function isPayloadValueArray(value: PayloadValue): value is Array<PayloadValue> {
-	return Array.isArray(value);
-}
-
 export function messageArrayKey(payload: Payload): string | undefined {
 	return MESSAGE_ARRAY_KEYS.find((key) => Array.isArray(payload[key]));
 }
@@ -110,7 +106,7 @@ function prefixMismatch(captured: Payload, rebuilt: Payload, key: string, cacheN
 	const before = captured[key];
 	const after = rebuilt[key];
 
-	if (!isPayloadValueArray(before) || !isPayloadValueArray(after)) {return { reason: `request has no "${key}" array` };}
+	if (!Array.isArray(before) || !Array.isArray(after)) {return { reason: `request has no "${key}" array` };}
 
 	let end = before.length;
 
@@ -135,7 +131,7 @@ function isTrailingEffort(item: unknown): item is Payload {
 export function withSharedPrefixCache(payload: Payload, cacheKey: string) {
 	const input = payload.input;
 
-	if (!isString(payload.prompt_cache_key) || !isPlainObject(payload.prompt_cache_options) || !isPayloadValueArray(input)) {return payload;}
+	if (!isString(payload.prompt_cache_key) || !isPlainObject(payload.prompt_cache_options) || !Array.isArray(input)) {return payload;}
 
 	const [first, ...rest] = input;
 
@@ -284,21 +280,21 @@ export function piCompactionInput(
 }
 
 export interface CheckpointDetails {
-	readFiles?: unknown;
-	modifiedFiles?: unknown;
+	readFiles?: PayloadValue;
+	modifiedFiles?: PayloadValue;
+}
+
+function addStringFiles(target: Set<string>, value: PayloadValue): void {
+	if (Array.isArray(value)) {for (const file of value) {if (isString(file)) {target.add(file);}}}
 }
 
 // Pi carries file lists forward only from its own compactions, so this merges the previous `details`.
 export function checkpointSummary(text: string, fileOps: FileOperations, previousDetails: CheckpointDetails | undefined) {
 	const read = new Set(fileOps.read);
 	const modified = new Set([...fileOps.written, ...fileOps.edited]);
-	const previousRead = previousDetails?.readFiles;
 
-	if (Array.isArray(previousRead)) {for (const file of previousRead) {if (isString(file)) {read.add(file);}}}
-
-	const previousModified = previousDetails?.modifiedFiles;
-
-	if (Array.isArray(previousModified)) {for (const file of previousModified) {if (isString(file)) {modified.add(file);}}}
+	addStringFiles(read, previousDetails?.readFiles);
+	addStringFiles(modified, previousDetails?.modifiedFiles);
 
 	const readFiles = [...read].filter((file) => !modified.has(file)).sort();
 	const modifiedFiles = [...modified].sort();
