@@ -402,6 +402,11 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				...(prefix
 					? {
 						onPayload: (params: unknown) => {
+							if (!isPlainObject(params)) {
+								mismatch = { reason: "the provider payload is not an object" };
+								throw new Error(PREFIX_MISMATCH);
+							}
+
 							const built = summaryPayload(params, prefix, sharedKey, cacheNeutral);
 							requestInfo.sharedPrefix = built.sharedPrefix;
 
@@ -448,7 +453,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		if (!summary) {return fallBack("the model returned no summary text");}
 
-		const checkpoint = checkpointSummary(summary, preparation.fileOps, getLatestCompactionEntry(event.branchEntries)?.details);
+		const latestDetails = getLatestCompactionEntry(event.branchEntries)?.details;
+		const checkpoint = checkpointSummary(summary, preparation.fileOps, isPlainObject(latestDetails) ? latestDetails : undefined);
 		const promptTokens = response.usage.input + response.usage.cacheRead + response.usage.cacheWrite;
 
 		if (promptTokens > 0) {

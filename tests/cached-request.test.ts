@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "../cached-request.ts";
+import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const entry = (id: string, message: AgentMessage) => ({ type: "message", id, parentId: null, timestamp: "", message }) as SessionEntry;
@@ -51,7 +51,7 @@ test("a changed message or request field is reported with the text around the ch
 		summaryPayload({ model: "other", messages: [...prefix.payload.messages, { role: "user", content: "x" }] }, prefix, undefined, none),
 		{ reason: 'request field "model" differs', captured: '"m"', rebuilt: '"other"', sharedPrefix: false },
 	);
-	assert.deepEqual(summaryPayload("not a payload", prefix, undefined, none), { reason: "the provider payload is not an object", sharedPrefix: false });
+	assert.equal(isPlainObject("not a payload"), false);
 });
 
 test("trailing messages are the branch entries after the captured transcript", () => {
@@ -183,4 +183,41 @@ test("the summary ends with one set of file lists, merged with the previous comp
 	assert.equal(checkpoint.summary, "## Goal\nEdit notes.\n\n<read-files>\na.ts\nb.ts\n</read-files>\n\n<modified-files>\nnotes.txt\nold.txt\n</modified-files>");
 	assert.deepEqual(checkpoint.readFiles, ["a.ts", "b.ts"]);
 	assert.deepEqual(checkpoint.modifiedFiles, ["notes.txt", "old.txt"]);
+});
+
+test("a summary request without a message array is reported instead of sent", () => {
+	const prefix = { payload: { model: "m", messages: [{ role: "user", content: "hi" }] }, key: "messages" };
+	assert.deepEqual(summaryPayload({ model: "m", messages: "summarize" }, prefix, undefined, none), {
+		reason: 'request has no "messages" array',
+		sharedPrefix: false,
+	});
+});
+
+test("a request whose first message is not the developer prompt keeps its input", () => {
+	const request = { model: "gpt-6-luna", prompt_cache_key: "session-1", prompt_cache_options: { ttl: "30m" }, input: [{ role: "user", content: "hi" }] };
+	assert.equal(withSharedPrefixCache(request, "pi-project"), request);
+});
+
+test("previous file lists that are not string arrays are ignored", () => {
+	const fileOps = { read: new Set(["a.ts"]), written: new Set<string>(), edited: new Set<string>() };
+	const checkpoint = checkpointSummary("notes", fileOps, { readFiles: "b.ts", modifiedFiles: ["old.txt"] });
+
+	assert.deepEqual(checkpoint.readFiles, ["a.ts"]);
+	assert.deepEqual(checkpoint.modifiedFiles, ["old.txt"]);
+});
+
+test("missing previous details leave the file lists alone", () => {
+	const fileOps = { read: new Set(["a.ts"]), written: new Set<string>(), edited: new Set<string>() };
+	const checkpoint = checkpointSummary("notes", fileOps, undefined);
+
+	assert.deepEqual(checkpoint.readFiles, ["a.ts"]);
+	assert.deepEqual(checkpoint.modifiedFiles, []);
+});
+
+test("a previous file list with mixed entries keeps its valid strings", () => {
+	const fileOps = { read: new Set(["a.ts"]), written: new Set<string>(), edited: new Set<string>() };
+	const checkpoint = checkpointSummary("notes", fileOps, { readFiles: ["b.ts", 123], modifiedFiles: ["old.txt", null] });
+
+	assert.deepEqual(checkpoint.readFiles, ["a.ts", "b.ts"]);
+	assert.deepEqual(checkpoint.modifiedFiles, ["old.txt"]);
 });
