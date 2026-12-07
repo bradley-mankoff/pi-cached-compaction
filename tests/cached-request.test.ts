@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "../cached-request.ts";
+import { checkpointSummary, isPlainObject, keptStart, summaryPayload, thinkingLevelFromPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const entry = (id: string, message: AgentMessage) => ({ type: "message", id, parentId: null, timestamp: "", message }) as SessionEntry;
@@ -220,4 +220,96 @@ test("a previous file list with mixed entries keeps its valid strings", () => {
 
 	assert.deepEqual(checkpoint.readFiles, ["a.ts", "b.ts"]);
 	assert.deepEqual(checkpoint.modifiedFiles, ["old.txt"]);
+});
+
+test("a captured request sent at low yields low while the session stays off, so the summary prefix still matches", () => {
+	assert.equal(thinkingLevelFromPayload({ model: "m", thinking: { type: "enabled" }, reasoning_effort: "low" }), "low");
+	assert.equal(thinkingLevelFromPayload({ model: "m", thinking: { type: "disabled" } }), "off");
+	assert.equal(thinkingLevelFromPayload({ model: "m", messages: [{ role: "user", content: "hi" }] }), undefined);
+});
+
+test("a provider-mapped effort reads back as the pi level that sent it", () => {
+	assert.equal(thinkingLevelFromPayload({ model: "m", reasoning_effort: "efficient" }, { low: "efficient", off: "none" }), "low");
+	assert.equal(thinkingLevelFromPayload({ model: "m", reasoning: { effort: "none" } }, { low: "efficient", off: "none" }), "off");
+});
+
+test("an Anthropic mid-conversation payload reads the trailing effort marker, not the fixed top-level effort", () => {
+	const payload = {
+		model: "claude-opus-5-5",
+		output_config: { effort: "low" },
+		thinking: { type: "adaptive" },
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "hi" }] },
+			{ role: "system", content: [], output_config: { effort: "high" } },
+		],
+	};
+
+	assert.equal(thinkingLevelFromPayload(payload), "high");
+});
+
+test("a payload without effort markers still reads the top-level effort, so a physical selection is unchanged", () => {
+	const anthropic = {
+		model: "claude-opus-4-7",
+		output_config: { effort: "high" },
+		thinking: { type: "adaptive" },
+		messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+	};
+
+	assert.equal(thinkingLevelFromPayload(anthropic), "high");
+
+	const openai = {
+		model: "gpt-5",
+		reasoning: { effort: "medium", summary: "auto" },
+		input: [{ role: "user", content: "hi" }],
+	};
+
+	assert.equal(thinkingLevelFromPayload(openai), "medium");
+});
+
+test("an OpenAI mid-conversation payload reads the trailing configuration update, not the pinned request effort", () => {
+	const payload = {
+		model: "gpt-5",
+		reasoning: { effort: "medium", summary: "auto" },
+		input: [
+			{ role: "user", content: "hi" },
+			{ type: "configuration_update", reasoning: { effort: "high" } },
+		],
+	};
+
+	assert.equal(thinkingLevelFromPayload(payload), "high");
+});
+
+test("a provider-mapped effort marker reads back as the pi level that sent it", () => {
+	const payload = {
+		model: "m",
+		reasoning: { effort: "medium" },
+		input: [
+			{ role: "user", content: "hi" },
+			{ type: "configuration_update", reasoning: { effort: "verbose" } },
+		],
+	};
+
+	assert.equal(thinkingLevelFromPayload(payload, { high: "verbose" }), "high");
+});
+
+test("an effort marker of none reads back as off", () => {
+	const payload = {
+		model: "gpt-5",
+		reasoning: { effort: "none" },
+		input: [
+			{ role: "user", content: "hi" },
+			{ type: "configuration_update", reasoning: { effort: "none" } },
+		],
+	};
+
+	assert.equal(thinkingLevelFromPayload(payload), "off");
+});
+
+test("a summary rebuilt at the session level mismatches a request sent at low, and matches when rebuilt at low", () => {
+	const captured = { model: "m", thinking: { type: "enabled" }, reasoning_effort: "low", messages: [{ role: "user", content: "hi" }] };
+	const prefix = { payload: captured, key: "messages" };
+	const atSessionLevel = { model: "m", thinking: { type: "disabled" }, messages: [...captured.messages, { role: "user", content: "summarize" }] };
+	assert.equal(reason(summaryPayload(atSessionLevel, prefix, undefined, none)), 'request field "thinking" differs');
+	const atCapturedLevel = { model: "m", thinking: { type: "enabled" }, reasoning_effort: "low", messages: [...captured.messages, { role: "user", content: "summarize" }] };
+	assert.deepEqual(summaryPayload(atCapturedLevel, prefix, undefined, none), { payload: atCapturedLevel, sharedPrefix: false });
 });

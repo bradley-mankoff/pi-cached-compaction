@@ -1,6 +1,6 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { buildSessionProjection, convertToLlm, estimateTokens, serializeConversation, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
 import type { FileOperations, SessionBeforeCompactEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 
@@ -30,6 +30,106 @@ function isString(value: unknown): value is string {
 
 export function messageArrayKey(payload: Payload): string | undefined {
 	return MESSAGE_ARRAY_KEYS.find((key) => Array.isArray(payload[key]));
+}
+
+const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+function isThinkingLevel(value: string): value is ThinkingLevel {
+	return THINKING_LEVELS.has(value);
+}
+
+function mappedThinkingLevel(value: string, thinkingLevelMap: ThinkingLevelMap | undefined): ThinkingLevel | undefined {
+	if (thinkingLevelMap) {
+		for (const [level, mapped] of Object.entries(thinkingLevelMap)) {
+			if (mapped === value && isThinkingLevel(level)) {return level;}
+		}
+	}
+
+	if (isThinkingLevel(value)) {return value;}
+
+	// OpenRouter sends this provider value when the request runs without thinking.
+	if (value === "none") {return "off";}
+
+	return undefined;
+}
+
+// Providers that move the thinking level between messages keep the top-level effort field fixed: Anthropic
+// models with supportsMidConvoEffort always send output_config { effort: "low" } while each reply's level
+// travels in a trailing { role: "system", output_config: { effort } } message, and OpenAI Responses models
+// with supportsMidConvoEffort pin reasoning.effort to "medium" while configuration_update items carry the
+// level. Reading the fixed top-level field would report low (or medium) for every request, so when such
+// markers are present the trailing one names the level that was sent.
+interface MarkerLevel {
+	/** The level the trailing effort marker names, when it maps to a pi level. */
+	level: ThinkingLevel | undefined;
+	/** Whether the payload carries mid-conversation effort markers at all. */
+	present: boolean;
+}
+
+function markerThinkingLevel(payload: Payload, thinkingLevelMap: ThinkingLevelMap | undefined): MarkerLevel {
+	let level: ThinkingLevel | undefined;
+	let present = false;
+
+	for (const key of MESSAGE_ARRAY_KEYS) {
+		const items = payload[key];
+
+		if (!Array.isArray(items)) {continue;}
+
+		for (const item of items) {
+			if (!isPlainObject(item)) {continue;}
+
+			let effort: unknown;
+
+			if (item.role === "system" && isPlainObject(item.output_config)) {effort = item.output_config.effort;}
+			else if (item.type === "configuration_update" && isPlainObject(item.reasoning)) {effort = item.reasoning.effort;}
+			else {continue;}
+
+			present = true;
+
+			if (isString(effort)) {
+				const mapped = mappedThinkingLevel(effort, thinkingLevelMap);
+
+				if (mapped) {level = mapped;}
+			}
+		}
+	}
+
+	return { level, present };
+}
+
+// The level a captured request was sent with, read back from the provider payload. Under a Chain
+// (a pi 1.8 virtual model) each entry sets the physical request's level while the session stays off,
+// so the session level no longer names the level the cache prefix was written with. Providers encode
+// the level under different fields; an explicit off marker still counts when no level is present.
+// Mid-conversation effort markers name the sent level; only when none is present do the top-level
+// fields apply, since those stay pinned to a fixed value on such payloads.
+// Returns undefined when the payload names no level, and the caller falls back to the session level.
+export function thinkingLevelFromPayload(payload: Payload, thinkingLevelMap?: ThinkingLevelMap): ThinkingLevel | undefined {
+	const marker = markerThinkingLevel(payload, thinkingLevelMap);
+
+	if (marker.level) {return marker.level;}
+
+	const effort = payload.reasoning_effort;
+	const nested = !marker.present && isPlainObject(payload.reasoning) ? payload.reasoning.effort : undefined;
+	const output = !marker.present && isPlainObject(payload.output_config) ? payload.output_config.effort : undefined;
+	const camel = payload.reasoningEffort;
+	const thinking = payload.thinking;
+
+	for (const candidate of [effort, nested, output, camel, isString(thinking) ? thinking : undefined]) {
+		if (isString(candidate)) {
+			const level = mappedThinkingLevel(candidate, thinkingLevelMap);
+
+			if (level) {return level;}
+		}
+	}
+
+	if (isPlainObject(thinking) && thinking.type === "disabled") {return "off";}
+
+	if (payload.enable_thinking === false) {return "off";}
+
+	if (isPlainObject(payload.reasoning) && payload.reasoning.enabled === false) {return "off";}
+
+	return undefined;
 }
 
 function sameMessage(a: AgentMessage, b: AgentMessage): boolean {
