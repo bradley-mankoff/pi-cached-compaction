@@ -302,8 +302,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (isKimiOnMoonshot(model)) {payload = withKimiLongCache(payload);}
 
 		if (transcript) {
-			const thinkingLevel = thinkingLevelFromPayload(payload, model.thinkingLevelMap);
-			captured = thinkingLevel ? { transcript, payload, model, at: Date.now(), thinkingLevel } : { transcript, payload, model, at: Date.now() };
+			captured = { transcript, payload, model, at: Date.now(), thinkingLevel: thinkingLevelFromPayload(payload, model.thinkingLevelMap) };
 		}
 
 		return payload === event.payload ? undefined : payload;

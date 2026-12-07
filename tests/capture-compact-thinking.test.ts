@@ -213,7 +213,10 @@ test("a captured request sent at high while the session is off compacts at high 
 		assert.equal(seenReasoning, "high");
 
 		const records = readTraces("thinking-seam-session", 10);
-		const compact = records.find((record) => record.event === "compact");
+
+		// The trace file is shared across runs: its path binds at import time, before this test redirects
+		// PI_CODING_AGENT_DIR, so stale records for this session survive. Pick this run's record by its temp dir.
+		const compact = records.findLast((record) => record.event === "compact" && record.cwd === dir);
 		assert.ok(compact && compact.event === "compact");
 		assert.equal(compact.request?.thinking, "high");
 	} finally {

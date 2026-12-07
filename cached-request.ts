@@ -78,7 +78,7 @@ function markerThinkingLevel(payload: Payload, thinkingLevelMap: ThinkingLevelMa
 		for (const item of items) {
 			if (!isPlainObject(item)) {continue;}
 
-		let effort: unknown;
+			let effort: unknown;
 
 			if (item.role === "system" && isPlainObject(item.output_config)) {effort = item.output_config.effort;}
 			else if (item.type === "configuration_update" && isPlainObject(item.reasoning)) {effort = item.reasoning.effort;}
