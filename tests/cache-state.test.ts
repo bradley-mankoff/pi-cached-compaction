@@ -161,6 +161,101 @@ test("the lifetime is the tier the latest write reported, the model's figure for
 	assert.deepEqual(lifetime(gpt, [reply("a", 1, { cacheRead: 500 })]), { ms: 1_800_000, source: "OpenAI's minimum" });
 });
 
+test("opencode-go DeepSeek compacts at 29 minutes with no declared lifetime", () => {
+	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions" } as Model<Api>;
+
+	assert.deepEqual(lifetime(deepseek, [reply("a", 1000, { cacheRead: 500 })]), { ms: 1_760_000, source: "measured for this fork" });
+});
+
+test("the other measured opencode-go models compact at their minute", () => {
+	const cached = [reply("a", 1000, { cacheRead: 500 })];
+
+	assert.deepEqual(lifetime({ provider: "opencode-go", id: "gpt-6-luna", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
+	assert.deepEqual(lifetime({ provider: "opencode-go", id: "gpt-5.6-luna", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
+	assert.deepEqual(lifetime({ provider: "opencode-go", id: "muse-spark-1.3-contributor", api: "openai-completions" } as Model<Api>, cached), { ms: 1_700_000, source: "measured for this fork" });
+});
+
+test("every Codex seat model compacts at 29 minutes", () => {
+	const cached = [reply("a", 1000, { cacheRead: 500 })];
+
+	assert.deepEqual(lifetime({ provider: "openai-codex", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
+	assert.deepEqual(lifetime({ provider: "codex-arivan", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
+	assert.deepEqual(lifetime({ provider: "codex-bradley", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
+	assert.deepEqual(lifetime({ provider: "openai-codex", id: "some-future-model", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" }, "the wildcard covers models the catalog adds later");
+});
+
+test("claude-bridge compacts at 58 minutes on the long tier and keeps a reported 5-minute cache", () => {
+	const haiku = { provider: "claude-bridge", id: "claude-haiku-5-5", api: "claude-bridge" } as Model<Api>;
+	const before = process.env.PI_CACHE_RETENTION;
+
+	try {
+		process.env.PI_CACHE_RETENTION = "long";
+		assert.deepEqual(lifetime(haiku, [reply("a", 1000, { cacheRead: 500 })]), { ms: 3_500_000, source: "measured for this fork" });
+		assert.deepEqual(lifetime(haiku, [reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 })]), { ms: 3_500_000, source: "measured for this fork" });
+		assert.deepEqual(
+			lifetime(haiku, [reply("a", 1, { cacheWrite: 40, cacheWrite1h: 0 })]),
+			{ ms: 300_000, source: "reported by the provider" },
+			"only the long tier is built in, so a reported 5-minute cache keeps its 5 minutes",
+		);
+	} finally {
+		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
+		else {process.env.PI_CACHE_RETENTION = before;}
+	}
+});
+
+test("built-in lifetimes leave the 20-second lead, so compaction starts at the rule's minute", () => {
+	const cached = [reply("a", 1000, { cacheRead: 500 })];
+	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions" } as Model<Api>;
+	const spark = { provider: "opencode-go", id: "muse-spark-1.3-contributor", api: "openai-completions" } as Model<Api>;
+	const before = process.env.PI_CACHE_RETENTION;
+
+	try {
+		process.env.PI_CACHE_RETENTION = "long";
+		const bridge = { provider: "claude-bridge", id: "claude-haiku-5-5", api: "claude-bridge" } as Model<Api>;
+		const minutes = (model: Model<Api>) => (lifetime(model, cached)?.ms ?? 0) - 20_000;
+
+		assert.equal(minutes(deepseek), 29 * 60_000);
+		assert.equal(minutes(spark), 28 * 60_000);
+		assert.equal(minutes(bridge), 58 * 60_000);
+	} finally {
+		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
+		else {process.env.PI_CACHE_RETENTION = before;}
+	}
+});
+
+test("a declared promptCache still wins over the built-in time", () => {
+	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions", promptCache: { short: 60, long: 7200 } } as Model<Api>;
+	const long = reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 });
+	const before = process.env.PI_CACHE_RETENTION;
+
+	try {
+		assert.deepEqual(lifetime(deepseek, [long]), { ms: 7_200_000, source: "declared by the model" });
+		delete process.env.PI_CACHE_RETENTION;
+		assert.deepEqual(lifetime(deepseek, [reply("a", 1000, { cacheRead: 500 })]), { ms: 60_000, source: "declared by the model" });
+		process.env.PI_CACHE_RETENTION = "long";
+		assert.deepEqual(lifetime(deepseek, [reply("a", 1000, { cacheRead: 500 })]), { ms: 7_200_000, source: "declared by the model" });
+	} finally {
+		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
+		else {process.env.PI_CACHE_RETENTION = before;}
+	}
+});
+
+test("a model in none of the rules behaves as today", () => {
+	const other = { provider: "opencode-go", id: "grok-4.7", api: "openai-responses" } as Model<Api>;
+
+	assert.equal(lifetime(other, [reply("a", 1, { cacheRead: 500 })]), undefined);
+	assert.deepEqual(lifetime(other, [reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 })]), { ms: 3_600_000, source: "reported by the provider" });
+});
+
+test("under a Chain the built-in time comes from the resolved physical model", () => {
+	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions" } as Model<Api>;
+	const branch = [physicalReply("b", "opencode-go", "deepseek-v4.1-flash", 2000, { cacheRead: 500 })];
+	const resolved = resolveEffectiveModel(chain, branch, findModel([claude, deepseek]));
+
+	assert.equal(resolved, deepseek);
+	assert.deepEqual(resolved && lifetime(resolved, branch), { ms: 1_760_000, source: "measured for this fork" });
+});
+
 test("Kimi K3 on Moonshot's API caches for 5 minutes, or 1 hour when Pi asks for the longer cache", () => {
 	const kimi = { provider: "moonshotai", id: "kimi-k3", api: "openai-completions", baseUrl: "https://api.moonshot.ai/v1" } as Model<Api>;
 	const before = process.env.PI_CACHE_RETENTION;
