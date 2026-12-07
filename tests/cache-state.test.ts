@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { cacheState, isVirtualModel, resolveEffectiveModel, resolveMessageModel } from "../cache-state.ts";
@@ -13,6 +14,21 @@ const throwingFind = (): Model<Api> | undefined => {
 	throw new Error("the catalog is not consulted for a physical selection");
 };
 
+const assistantReply = (id: string, api: string, provider: string, model: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
+	({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "",
+		message: { role: "assistant", content: [], api, provider, model, timestamp, stopReason, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, ...usage } },
+	}) as SessionEntry;
+
+const reply = (id: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
+	assistantReply(id, "anthropic-messages", "anthropic", "claude", timestamp, usage, stopReason);
+
+const physicalReply = (id: string, provider: string, model: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
+	assistantReply(id, "openai-completions", provider, model, timestamp, usage, stopReason);
+
 test("a model is virtual exactly when its api is pi-virtual, on any pi version", () => {
 	assert.equal(isVirtualModel(chain), true);
 	assert.equal(isVirtualModel(claude), false);
@@ -25,29 +41,11 @@ test("a physical selection is used as-is, without reading the branch", () => {
 	assert.equal(resolveEffectiveModel(undefined, [reply("a", 1, { cacheRead: 500 })], throwingFind), undefined);
 });
 
-const reply = (id: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
-	({
-		type: "message",
-		id,
-		parentId: null,
-		timestamp: "",
-		message: { role: "assistant", content: [], api: "anthropic-messages", provider: "anthropic", model: "claude", timestamp, stopReason, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, ...usage } },
-	}) as SessionEntry;
-
 const compaction = { type: "compaction", id: "c", parentId: null, timestamp: "" } as SessionEntry;
 
 const lifetime = (model: Model<Api>, entries: Array<SessionEntry>) => cacheState(model, entries).lifetime;
 
 const kimiLifetime = (model: Model<Api>) => cacheState(model, [reply("a", 1, { cacheRead: 500 })]).lifetime;
-
-const physicalReply = (id: string, provider: string, model: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
-	({
-		type: "message",
-		id,
-		parentId: null,
-		timestamp: "",
-		message: { role: "assistant", content: [], api: "openai-completions", provider, model, timestamp, stopReason, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, ...usage } },
-	}) as SessionEntry;
 
 test("under a virtual selection the latest successful assistant message decides the model", () => {
 	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions", promptCache: { short: 300, long: 300 } } as Model<Api>;
@@ -94,7 +92,7 @@ test("replies that errored, aborted, or never routed do not decide the model", (
 		id: "a",
 		parentId: null,
 		timestamp: "",
-		message: { role: "assistant", content: [], api: "pi-virtual", provider: "chain", model: "compact", timestamp: 1000, stopReason: "error", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+		message: { role: "assistant", content: [], api: "pi-virtual", provider: "chain", model: "compact", timestamp: 1000, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
 	} as SessionEntry;
 
 	assert.equal(resolveEffectiveModel(chain, [unrouted], find), chain);
@@ -110,12 +108,22 @@ test("with no assistant message yet the virtual selection stands, with no clock 
 
 test("the starting assistant message names the request's physical model", () => {
 	const find = findModel([bridge, claude]);
-	const started = { role: "assistant", content: [], api: "claude-bridge", provider: "claude-bridge", model: "claude-haiku-5-5", timestamp: 1000, stopReason: "stop" };
 
-	assert.equal(resolveMessageModel(started as never, find), bridge);
-	assert.equal(resolveMessageModel({ role: "user", content: "hi", timestamp: 1000 } as never, find), undefined);
-	assert.equal(resolveMessageModel({ role: "assistant", content: [], api: "pi-virtual", provider: "chain", model: "compact", timestamp: 1000, stopReason: "stop" } as never, find), undefined);
-	assert.equal(resolveMessageModel(started as never, findModel([claude])), undefined);
+	const started: AgentMessage = {
+		role: "assistant",
+		content: [],
+		api: "claude-bridge",
+		provider: "claude-bridge",
+		model: "claude-haiku-5-5",
+		timestamp: 1000,
+		stopReason: "stop",
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	};
+
+	assert.equal(resolveMessageModel(started, find), bridge);
+	assert.equal(resolveMessageModel({ role: "user", content: "hi", timestamp: 1000 }, find), undefined);
+	assert.equal(resolveMessageModel({ role: "assistant", content: [], api: "pi-virtual", provider: "chain", model: "compact", timestamp: 1000, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }, find), undefined);
+	assert.equal(resolveMessageModel(started, findModel([claude])), undefined);
 });
 
 test("under a virtual selection routed to the bridge the branch resolves the bridge model", () => {
