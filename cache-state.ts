@@ -15,24 +15,37 @@ const BUILTIN_SOURCE = "measured for this fork";
 const BUILTIN_LEAD_SECONDS = 20;
 
 interface BuiltinRule {
-	provider: string;
+	providers: ReadonlyArray<string>;
 	models: ReadonlyArray<string> | "*";
 	compactAfterMinutes: number;
 	tiers: ReadonlyArray<"short" | "long">;
 }
 
 const BUILTIN_RULES: ReadonlyArray<BuiltinRule> = [
-	{ provider: "opencode-go", models: ["deepseek-v4.1-flash", "gpt-6-luna", "gpt-5.6-luna"], compactAfterMinutes: 29, tiers: ["short", "long"] },
-	{ provider: "opencode-go", models: ["muse-spark-1.3-contributor"], compactAfterMinutes: 28, tiers: ["short", "long"] },
-	{ provider: "openai-codex", models: "*", compactAfterMinutes: 29, tiers: ["short", "long"] },
-	{ provider: "codex-arivan", models: "*", compactAfterMinutes: 29, tiers: ["short", "long"] },
-	{ provider: "codex-bradley", models: "*", compactAfterMinutes: 29, tiers: ["short", "long"] },
-	{ provider: "claude-bridge", models: "*", compactAfterMinutes: 58, tiers: ["long"] },
+	{
+		providers: ["opencode-go"],
+		models: ["deepseek-v4.1-flash", "gpt-6-luna", "gpt-5.6-luna"],
+		compactAfterMinutes: 29,
+		tiers: ["short", "long"],
+	},
+	{
+		providers: ["opencode-go"],
+		models: ["muse-spark-1.3-contributor"],
+		compactAfterMinutes: 28,
+		tiers: ["short", "long"],
+	},
+	{
+		providers: ["openai-codex", "codex-arivan", "codex-bradley"],
+		models: "*",
+		compactAfterMinutes: 29,
+		tiers: ["short", "long"],
+	},
+	{ providers: ["claude-bridge"], models: "*", compactAfterMinutes: 58, tiers: ["long"] },
 ];
 
 function builtinLifetimeSeconds(model: Model<Api>, tier: "short" | "long"): number | undefined {
 	for (const rule of BUILTIN_RULES) {
-		if (rule.provider !== model.provider || !rule.tiers.includes(tier)) {continue;}
+		if (!rule.providers.includes(model.provider) || !rule.tiers.includes(tier)) {continue;}
 
 		if (rule.models !== "*" && !rule.models.includes(model.id)) {continue;}
 
