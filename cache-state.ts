@@ -7,6 +7,54 @@ const REPORTED_TIER_SECONDS = { short: 300, long: 3600 } as const;
 const OPENAI_MIN_LIFETIME_SECONDS = 1800;
 const KIMI_TTL_SECONDS = { short: 300, long: 3600 } as const;
 
+// Fork-only: idle minutes after which compaction starts, measured for this fork
+// (docs/measured-compaction-times.md). The add-on compacts EXPIRY_LEAD_MS (20 s)
+// before a lifetime ends, so each built-in lifetime is the compaction minute
+// times 60 plus that lead: compaction starts at 29:00, 28:00 and 58:00.
+const BUILTIN_SOURCE = "measured for this fork";
+const BUILTIN_LEAD_SECONDS = 20;
+
+interface BuiltinRule {
+	providers: ReadonlyArray<string>;
+	models: ReadonlyArray<string> | "*";
+	compactAfterMinutes: number;
+	tiers: ReadonlyArray<"short" | "long">;
+}
+
+const BUILTIN_RULES: ReadonlyArray<BuiltinRule> = [
+	{
+		providers: ["opencode-go"],
+		models: ["deepseek-v4.1-flash", "gpt-6-luna", "gpt-5.6-luna"],
+		compactAfterMinutes: 29,
+		tiers: ["short", "long"],
+	},
+	{
+		providers: ["opencode-go"],
+		models: ["muse-spark-1.3-contributor"],
+		compactAfterMinutes: 28,
+		tiers: ["short", "long"],
+	},
+	{
+		providers: ["openai-codex", "codex-arivan", "codex-bradley"],
+		models: "*",
+		compactAfterMinutes: 29,
+		tiers: ["short", "long"],
+	},
+	{ providers: ["claude-bridge"], models: "*", compactAfterMinutes: 58, tiers: ["long"] },
+];
+
+function builtinLifetimeSeconds(model: Model<Api>, tier: "short" | "long"): number | undefined {
+	for (const rule of BUILTIN_RULES) {
+		if (!rule.providers.includes(model.provider) || !rule.tiers.includes(tier)) {continue;}
+
+		if (rule.models !== "*" && !rule.models.includes(model.id)) {continue;}
+
+		return rule.compactAfterMinutes * 60 + BUILTIN_LEAD_SECONDS;
+	}
+
+	return undefined;
+}
+
 interface ExplicitPromptCacheCompat {
 	supportsExplicitPromptCacheMode: boolean;
 }
@@ -102,10 +150,13 @@ export function cacheState(model: Model<Api>, entries: Array<SessionEntry>): Cac
 		}
 	}
 
-	const declared = model.promptCache?.[reported ?? (process.env.PI_CACHE_RETENTION === "long" ? "long" : "short")];
+	const tier = reported ?? (process.env.PI_CACHE_RETENTION === "long" ? "long" : "short");
+	const declared = model.promptCache?.[tier];
+	const builtin = builtinLifetimeSeconds(model, tier);
 	let lifetime: CacheState["lifetime"];
 
 	if (declared !== undefined) {lifetime = { ms: declared * 1000, source: "declared by the model" };}
+	else if (builtin !== undefined) {lifetime = { ms: builtin * 1000, source: BUILTIN_SOURCE };}
 	else if (reported) {lifetime = { ms: REPORTED_TIER_SECONDS[reported] * 1000, source: "reported by the provider" };}
 	else if (hasExplicitPromptCache(model)) {lifetime = { ms: OPENAI_MIN_LIFETIME_SECONDS * 1000, source: "OpenAI's minimum" };}
 	else if (isKimiOnMoonshot(model)) {
