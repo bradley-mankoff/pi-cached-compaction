@@ -1,25 +1,138 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { cacheState } from "../cache-state.ts";
+import { cacheState, isVirtualModel, resolveEffectiveModel, resolveMessageModel } from "../cache-state.ts";
 
 const claude = { provider: "anthropic", id: "claude", api: "anthropic-messages" } as Model<Api>;
+const chain = { provider: "chain", id: "compact", api: "pi-virtual" } as Model<Api>;
+const bridge = { provider: "claude-bridge", id: "claude-haiku-5-5", api: "claude-bridge" } as Model<Api>;
+const findModel = (models: Array<Model<Api>>) => (provider: string, id: string) => models.find((model) => model.provider === provider && model.id === id);
 
-const reply = (id: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
+const throwingFind = (): Model<Api> | undefined => {
+	throw new Error("the catalog is not consulted for a physical selection");
+};
+
+const assistantReply = (id: string, api: string, provider: string, model: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
 	({
 		type: "message",
 		id,
 		parentId: null,
 		timestamp: "",
-		message: { role: "assistant", content: [], api: "anthropic-messages", provider: "anthropic", model: "claude", timestamp, stopReason, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, ...usage } },
+		message: { role: "assistant", content: [], api, provider, model, timestamp, stopReason, usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, ...usage } },
 	}) as SessionEntry;
+
+const reply = (id: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
+	assistantReply(id, "anthropic-messages", "anthropic", "claude", timestamp, usage, stopReason);
+
+const physicalReply = (id: string, provider: string, model: string, timestamp: number, usage: { cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number }, stopReason = "stop") =>
+	assistantReply(id, "openai-completions", provider, model, timestamp, usage, stopReason);
+
+test("a model is virtual exactly when its api is pi-virtual, on any pi version", () => {
+	assert.equal(isVirtualModel(chain), true);
+	assert.equal(isVirtualModel(claude), false);
+	assert.equal(isVirtualModel(bridge), false);
+});
+
+test("a physical selection is used as-is, without reading the branch", () => {
+	assert.equal(resolveEffectiveModel(claude, [], throwingFind), claude);
+	assert.equal(resolveEffectiveModel(claude, [reply("a", 1, { cacheRead: 500 })], throwingFind), claude);
+	assert.equal(resolveEffectiveModel(undefined, [reply("a", 1, { cacheRead: 500 })], throwingFind), undefined);
+});
 
 const compaction = { type: "compaction", id: "c", parentId: null, timestamp: "" } as SessionEntry;
 
 const lifetime = (model: Model<Api>, entries: Array<SessionEntry>) => cacheState(model, entries).lifetime;
 
 const kimiLifetime = (model: Model<Api>) => cacheState(model, [reply("a", 1, { cacheRead: 500 })]).lifetime;
+
+test("under a virtual selection the latest successful assistant message decides the model", () => {
+	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions", promptCache: { short: 300, long: 300 } } as Model<Api>;
+
+	const branch = [
+		reply("a", 1000, { cacheRead: 500 }),
+		physicalReply("b", "opencode-go", "deepseek-v4.1-flash", 2000, { cacheRead: 500 }),
+	];
+
+	const find = findModel([claude, deepseek]);
+	const seen: Array<[string, string]> = [];
+
+	const recording = (provider: string, id: string) => {
+		seen.push([provider, id]);
+
+		return find(provider, id);
+	};
+
+	const resolved = resolveEffectiveModel(chain, branch, recording);
+
+	assert.equal(resolved, deepseek);
+	assert.deepEqual(seen, [["opencode-go", "deepseek-v4.1-flash"]]);
+	const state = resolved && cacheState(resolved, branch);
+
+	assert.deepEqual(state?.lifetime, { ms: 300_000, source: "declared by the model" });
+	assert.equal(state?.expiresAt, 302_000);
+});
+
+test("replies that errored, aborted, or never routed do not decide the model", () => {
+	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions" } as Model<Api>;
+	const find = findModel([claude, deepseek]);
+
+	const failed = [
+		physicalReply("a", "opencode-go", "deepseek-v4.1-flash", 1000, { cacheRead: 500 }),
+		reply("b", 2000, { cacheRead: 500 }, "error"),
+		physicalReply("c", "opencode-go", "deepseek-v4.1-flash", 3000, { cacheRead: 500 }, "aborted"),
+	];
+
+	assert.equal(resolveEffectiveModel(chain, failed, find), deepseek);
+	assert.equal(resolveEffectiveModel(chain, [reply("a", 1000, { cacheRead: 500 }, "error")], find), chain);
+
+	const unrouted = {
+		type: "message",
+		id: "a",
+		parentId: null,
+		timestamp: "",
+		message: { role: "assistant", content: [], api: "pi-virtual", provider: "chain", model: "compact", timestamp: 1000, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } },
+	} as SessionEntry;
+
+	assert.equal(resolveEffectiveModel(chain, [unrouted], find), chain);
+});
+
+test("with no assistant message yet the virtual selection stands, with no clock and no throw", () => {
+	const find = findModel([claude]);
+
+	assert.equal(resolveEffectiveModel(chain, [], find), chain);
+	assert.deepEqual(cacheState(chain, []), { lifetime: undefined, cached: false, expiresAt: undefined, replied: false });
+	assert.deepEqual(cacheState(resolveEffectiveModel(chain, [], find) ?? chain, []), { lifetime: undefined, cached: false, expiresAt: undefined, replied: false });
+});
+
+test("the starting assistant message names the request's physical model", () => {
+	const find = findModel([bridge, claude]);
+
+	const started: AgentMessage = {
+		role: "assistant",
+		content: [],
+		api: "claude-bridge",
+		provider: "claude-bridge",
+		model: "claude-haiku-5-5",
+		timestamp: 1000,
+		stopReason: "stop",
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	};
+
+	assert.equal(resolveMessageModel(started, find), bridge);
+	assert.equal(resolveMessageModel({ role: "user", content: "hi", timestamp: 1000 }, find), undefined);
+	assert.equal(resolveMessageModel({ role: "assistant", content: [], api: "pi-virtual", provider: "chain", model: "compact", timestamp: 1000, stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } }, find), undefined);
+	assert.equal(resolveMessageModel(started, findModel([claude])), undefined);
+});
+
+test("under a virtual selection routed to the bridge the branch resolves the bridge model", () => {
+	const branch = [physicalReply("a", "claude-bridge", "claude-haiku-5-5", 1000, { cacheRead: 500 })];
+	const resolved = resolveEffectiveModel(chain, branch, findModel([bridge]));
+
+	assert.equal(resolved, bridge);
+	assert.equal(resolved?.api, "claude-bridge");
+});
 
 test("the cache expires a lifetime after the latest cached request or cache-warming refresh, and resets at compaction", () => {
 	const declared = { ...claude, promptCache: { short: 300, long: 300 } } as Model<Api>;

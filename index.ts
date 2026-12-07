@@ -7,7 +7,7 @@ import type { Api, AssistantMessage, Model, ModelsSimpleStreamOptions, Usage } f
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot } from "./cache-state.ts";
+import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, resolveEffectiveModel, resolveMessageModel } from "./cache-state.ts";
 import type { CacheState } from "./cache-state.ts";
 import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, piCompactionInput, summaryInstruction, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "./cached-request.ts";
 import type { CachedPrefix, Payload, PrefixMismatch } from "./cached-request.ts";
@@ -70,6 +70,16 @@ const INTERACTIVE_OWNER = Symbol.for("pi-cached-compaction.interactive-long-rete
 // Only OpenAI keeps tool_choice out of the cached prefix; elsewhere changing it costs cache.
 function isOpenAiResponses(model: Model<Api>): boolean {
 	return model.provider === "openai" && model.api === "openai-responses";
+}
+
+function findModel(ctx: ExtensionContext) {
+	return (provider: string, id: string) => ctx.modelRegistry.find(provider, id);
+}
+
+// The model the add-on reasons about. Under a virtual selection (pi 1.8 chains) ctx.model names the
+// virtual model, which declares no cache lifetime, so the physical model of the latest successful reply stands in.
+function effectiveModel(ctx: ExtensionContext, entries: Array<SessionEntry>) {
+	return resolveEffectiveModel(ctx.model, entries, findModel(ctx));
 }
 
 function sharedPrefixKey(model: Model<Api>, cwd: string): string | undefined {
@@ -191,7 +201,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			return skip(`the context holds ${formatTokens(contextTokens)} tokens, under minContextTokens (${formatTokens(config.minContextTokens)})`);
 		}
 
-		const check = checkCachedPath(ctx.sessionManager.getBranch(), isChatModel(ctx.model) ? ctx.model : undefined);
+		const branch = ctx.sessionManager.getBranch();
+		const selected = effectiveModel(ctx, branch);
+		const check = checkCachedPath(branch, isChatModel(selected) ? selected : undefined);
 
 		if ("reason" in check) {return skip(check.reason);}
 
@@ -219,9 +231,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		stopTimer(ctx);
 
 		const readCache = () => {
-			const model = ctx.model;
+			const branch = ctx.sessionManager.getBranch();
+			const model = effectiveModel(ctx, branch);
 
-			return isChatModel(model) ? cacheState(model, ctx.sessionManager.getBranch()) : undefined;
+			return isChatModel(model) ? cacheState(model, branch) : undefined;
 		};
 
 		const first = readCache();
@@ -273,9 +286,11 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
 
-		const model = ctx.model;
+		if (!isPlainObject(event.payload)) {return;}
 
-		if (!isChatModel(model) || !isPlainObject(event.payload)) {return;}
+		const model = effectiveModel(ctx, ctx.sessionManager.getBranch());
+
+		if (!isChatModel(model)) {return;}
 
 		const sharedKey = sharedPrefixKey(model, ctx.cwd);
 		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
@@ -289,9 +304,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	pi.on("message_start", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
-		const candidate = ctx.model;
 
-		if (transcript && event.message.role === "assistant" && isChatModel(candidate) && candidate.api === BRIDGE_API) {captured = { transcript, model: candidate, at: Date.now() };}
+		if (!transcript || event.message.role !== "assistant") {return;}
+
+		const candidate = resolveMessageModel(event.message, findModel(ctx)) ?? effectiveModel(ctx, ctx.sessionManager.getBranch());
+
+		if (isChatModel(candidate) && candidate.api === BRIDGE_API) {captured = { transcript, model: candidate, at: Date.now() };}
 	});
 	pi.on("session_start", (_event, ctx) => {
 		applyRetention(config.cacheRetention === "long", ctx.hasUI);
@@ -370,10 +388,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		compactionTrigger = trigger;
 		const { preparation } = event;
 
+		const model = effectiveModel(ctx, event.branchEntries);
+
 		const record: CompactTrace = {
 			event: "compact",
 			trigger,
-			model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "none",
+			model: model ? `${model.provider}/${model.id}` : "none",
 			outcome: "cached",
 			tokensBefore: preparation.tokensBefore,
 			cwd: ctx.cwd,
@@ -389,7 +409,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		if (event.reason === "overflow") {return fallBack("the last request overflowed the context window");}
 
-		const check = checkCachedPath(event.branchEntries, ctx.model);
+		const check = checkCachedPath(event.branchEntries, model);
 
 		if ("reason" in check) {return fallBack(check.reason);}
 
@@ -563,7 +583,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			}
 
 			const entries = ctx.sessionManager.getBranch();
-			const model = ctx.model;
+			const model = effectiveModel(ctx, entries);
 			const chatModel = isChatModel(model) ? model : undefined;
 			const state = chatModel && cacheState(chatModel, entries);
 			let cache = "lifetime unknown, so no countdown";

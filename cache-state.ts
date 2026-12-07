@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isPlainObject } from "./cached-request.ts";
@@ -20,6 +21,46 @@ function isExplicitPromptCacheCompat(value: unknown): value is ExplicitPromptCac
 
 function isLongCacheRetentionCompat(value: unknown): value is LongCacheRetentionCompat {
 	return isPlainObject(value) && typeof value.supportsLongCacheRetention === "boolean";
+}
+
+// pi 1.8 registers virtual (chain) models under this api, while pi 1.3 has no virtual models at all,
+// so the add-on detects them by the api string instead of importing pi's isVirtualModel and stays loadable on both.
+export const VIRTUAL_MODEL_API = "pi-virtual";
+
+export function isVirtualModel(model: { api: string }): boolean {
+	return model.api === VIRTUAL_MODEL_API;
+}
+
+export function resolveEffectiveModel(
+	selected: Model<Api> | undefined,
+	entries: Array<SessionEntry>,
+	find: (provider: string, modelId: string) => Model<Api> | undefined,
+): Model<Api> | undefined {
+	if (selected === undefined || !isVirtualModel(selected)) {return selected;}
+
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+
+		if (entry.type !== "message" || entry.message.role !== "assistant") {continue;}
+
+		// A failed request may not have reached the provider, and a failed routing names the virtual model.
+		if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted" || isVirtualModel(entry.message)) {continue;}
+
+		const physical = find(entry.message.provider, entry.message.model);
+
+		if (physical) {return physical;}
+	}
+
+	return selected;
+}
+
+export function resolveMessageModel(
+	message: AgentMessage,
+	find: (provider: string, modelId: string) => Model<Api> | undefined,
+): Model<Api> | undefined {
+	if (message.role !== "assistant" || isVirtualModel(message)) {return undefined;}
+
+	return find(message.provider, message.model);
 }
 
 export function hasExplicitPromptCache(model: Model<Api>): boolean {
