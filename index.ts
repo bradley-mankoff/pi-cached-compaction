@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost, contentText } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessage, Model, ModelsSimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
@@ -9,7 +9,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { Text } from "@earendil-works/pi-tui";
 import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, resolveEffectiveModel, resolveMessageModel } from "./cache-state.ts";
 import type { CacheState } from "./cache-state.ts";
-import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, piCompactionInput, summaryInstruction, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "./cached-request.ts";
+import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, piCompactionInput, summaryInstruction, summaryPayload, thinkingLevelFromPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "./cached-request.ts";
 import type { CachedPrefix, Payload, PrefixMismatch } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
 import { appendTrace, comparison, describeTrace, formatDuration, formatElapsed, formatRemaining, formatTokens, readTraces, TRACE_PATH_LABEL, traceDetails } from "./trace.ts";
@@ -20,6 +20,10 @@ interface CapturedRequest {
 	payload?: Payload;
 	model: Model<Api>;
 	at: number;
+	// The level the captured request was sent with, read back from its payload. Under a Chain each entry
+	// sets the physical request's level while the session stays off, so the session level would mismatch
+	// the cached prefix. Absent when the payload names no level, and the summary falls back to the session.
+	thinkingLevel?: ThinkingLevel;
 }
 
 interface CachedPath {
@@ -297,7 +301,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		if (isKimiOnMoonshot(model)) {payload = withKimiLongCache(payload);}
 
-		if (transcript) {captured = { transcript, payload, model, at: Date.now() };}
+		if (transcript) {
+			const thinkingLevel = thinkingLevelFromPayload(payload, model.thinkingLevelMap);
+			captured = thinkingLevel ? { transcript, payload, model, at: Date.now(), thinkingLevel } : { transcript, payload, model, at: Date.now() };
+		}
 
 		return payload === event.payload ? undefined : payload;
 	});
@@ -438,7 +445,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		};
 
 		let mismatch: PrefixMismatch | undefined;
-		const thinkingLevel = pi.getThinkingLevel();
+		const thinkingLevel = request.thinkingLevel ?? pi.getThinkingLevel();
 		const controller = new AbortController();
 		const disableTools = prefix !== undefined && isOpenAiResponses(request.model);
 		const cacheNeutral = new Set(disableTools ? ["tool_choice"] : []);
