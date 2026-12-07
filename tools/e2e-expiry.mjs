@@ -74,20 +74,45 @@ const args = {};
 for (let index = 0; index < rawArgs.length; index++) {
   const value = rawArgs[index];
 
-  if (value.startsWith("--")) {
+  if (!value.startsWith("--")) {
+    continue;
+  }
+
+  const equals = value.indexOf("=");
+
+  if (equals !== -1) {
+    args[value.slice(2, equals)] = value.slice(equals + 1);
+  } else if (index + 1 < rawArgs.length && !rawArgs[index + 1].startsWith("--")) {
     args[value.slice(2)] = rawArgs[index + 1];
+    index += 1;
+  } else {
+    args[value.slice(2)] = true;
   }
 }
 
+const numberArg = (name, fallback) => {
+  const raw = args[name] ?? fallback;
+
+  const parsed = Number(raw);
+
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    process.stderr.write(`Unknown or invalid --${name}: ${raw}\n`);
+
+    process.exit(2);
+  }
+
+  return parsed;
+};
+
 const model = args.model ?? "opencode-go/deepseek-v4.1-flash";
 
-const expectMinutes = Number(args["expect-minutes"] ?? 29);
+const expectMinutes = numberArg("expect-minutes", 29);
 
-const targetTokens = Number(args["target-tokens"] ?? 150_000);
+const targetTokens = numberArg("target-tokens", 150_000);
 
-const turns = Number(args.turns ?? 8);
+const turns = numberArg("turns", 8);
 
-const toleranceSeconds = Number(args["tolerance-seconds"] ?? 15);
+const toleranceSeconds = numberArg("tolerance-seconds", 15);
 
 const log = args.log ?? join(process.cwd(), "e2e-expiry.jsonl");
 
@@ -224,6 +249,8 @@ rl.on("line", (line) => {
 
   if (event.type === "response" && event.success === false) {
     finish(false, `command ${event.command} failed: ${event.error}`);
+
+    return;
   }
 
   if (event.type === "message_end" && event.message?.role === "assistant") {
