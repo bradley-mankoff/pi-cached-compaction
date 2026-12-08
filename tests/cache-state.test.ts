@@ -3,7 +3,7 @@ import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { cacheState, isVirtualModel, resolveEffectiveModel, resolveMessageModel } from "../cache-state.ts";
+import { builtinLifetime, cacheState, isVirtualModel, resolveEffectiveModel, resolveMessageModel } from "../cache-state.ts";
 
 const claude = { provider: "anthropic", id: "claude", api: "anthropic-messages" } as Model<Api>;
 const chain = { provider: "chain", id: "compact", api: "pi-virtual" } as Model<Api>;
@@ -238,6 +238,27 @@ test("a declared promptCache still wins over the built-in time", () => {
 		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
 		else {process.env.PI_CACHE_RETENTION = before;}
 	}
+});
+
+test("builtinLifetime reports the built-in time per tier, with no declared promptCache", () => {
+	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions" } as Model<Api>;
+
+	assert.deepEqual(builtinLifetime(deepseek, "short"), { ms: 1_760_000, source: "measured for this fork" });
+	assert.deepEqual(builtinLifetime(deepseek, "long"), { ms: 1_760_000, source: "measured for this fork" });
+
+	const spark = { provider: "opencode-go", id: "muse-spark-1.3-contributor", api: "openai-completions" } as Model<Api>;
+
+	assert.deepEqual(builtinLifetime(spark, "long"), { ms: 1_700_000, source: "measured for this fork" });
+
+	const haiku = { provider: "claude-bridge", id: "claude-haiku-5-5", api: "claude-bridge" } as Model<Api>;
+
+	assert.deepEqual(builtinLifetime(haiku, "long"), { ms: 3_500_000, source: "measured for this fork" });
+	assert.equal(builtinLifetime(haiku, "short"), undefined);
+
+	const grok = { provider: "opencode-go", id: "grok-4.7", api: "openai-responses" } as Model<Api>;
+
+	assert.equal(builtinLifetime(grok, "short"), undefined);
+	assert.equal(builtinLifetime(grok, "long"), undefined);
 });
 
 test("a model in none of the rules behaves as today", () => {

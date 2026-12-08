@@ -55,6 +55,17 @@ function builtinLifetimeSeconds(model: Model<Api>, tier: "short" | "long"): numb
 	return undefined;
 }
 
+// The built-in lifetime for one model and tier, for tools that compare Pi's
+// resolved promptCache against the table (tools/check-lifetimes.mjs). A
+// declared model.promptCache still wins in cacheState; this only reports.
+export function builtinLifetime(model: Model<Api>, tier: "short" | "long"): CacheState["lifetime"] {
+	const seconds = builtinLifetimeSeconds(model, tier);
+
+	if (seconds === undefined) {return undefined;}
+
+	return { ms: seconds * 1000, source: BUILTIN_SOURCE };
+}
+
 interface ExplicitPromptCacheCompat {
 	supportsExplicitPromptCacheMode: boolean;
 }
