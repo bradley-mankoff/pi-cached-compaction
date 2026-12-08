@@ -1,4 +1,4 @@
-// Named owner contract for one row's built-in times, in seconds per tier.
+// Built-in times for one row, in seconds per tier.
 interface BuiltinSeconds {
 	short?: number;
 	long?: number;

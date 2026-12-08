@@ -63,7 +63,16 @@ for (let index = 0; index < rawArgs.length; index++) {
 		continue;
 	}
 
-	args[value.slice(2)] = rawArgs[index + 1];
+	const equals = value.indexOf("=");
+
+	if (equals !== -1) {
+		args[value.slice(2, equals)] = value.slice(equals + 1);
+	} else if (index + 1 < rawArgs.length && !rawArgs[index + 1].startsWith("--")) {
+		args[value.slice(2)] = rawArgs[index + 1];
+		index += 1;
+	} else {
+		args[value.slice(2)] = true;
+	}
 }
 
 const model = args.model ?? "opencode-go/deepseek-v4.1-flash";
@@ -81,6 +90,12 @@ const pi = spawnSync("pi", ["-p", "--no-session", "-nc", "--no-skills", "--no-to
 });
 
 closeSync(outFd);
+
+if (pi.error !== undefined) {
+	unlinkSync(outPath);
+	process.stderr.write(`check-lifetimes: could not start Pi: ${pi.error.message}\n`);
+	process.exit(1);
+}
 
 let output;
 
@@ -102,7 +117,7 @@ const coveredProviders = new Set(rows.filter((row) => row.builtin?.short !== und
 let bad = 0;
 let review = 0;
 
-for (const row of [...rows].sort((a, b) => (a.model < b.model ? -1 : 1))) {
+for (const row of [...rows].sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))) {
 	const provider = String(row.model).split("/")[0];
 	const declared = row.promptCache ?? {};
 	const builtin = row.builtin ?? {};
