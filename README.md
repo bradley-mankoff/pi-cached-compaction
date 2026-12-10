@@ -1,3 +1,5 @@
+> Fork of [nicobailon/pi-cached-compaction](https://github.com/nicobailon/pi-cached-compaction), made by Nico Bailon ([nicobailon](https://github.com/nicobailon)). This copy is maintained by Bradley Mankoff.
+
 # pi-cached-compaction
 
 Pi compaction that reads the prompt cache your session already built. On big sessions it costs a fraction of Pi's, and the summary is written from the full tool output instead of 2,000-character excerpts.
