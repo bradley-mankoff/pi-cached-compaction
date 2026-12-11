@@ -4,6 +4,8 @@ import { join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost, contentText } from "@earendil-works/pi-ai";
 import type { Api, AssistantMessage, Model, ModelsSimpleStreamOptions, Usage } from "@earendil-works/pi-ai";
+// oxlint-disable-next-line import/no-namespace -- Pi 1.7 exports no FooterComponent, so a named import would stop the add-on loading there.
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -12,7 +14,8 @@ import type { CacheState } from "./cache-state.ts";
 import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, piCompactionInput, summaryInstruction, summaryPayload, thinkingLevelFromPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "./cached-request.ts";
 import type { CachedPrefix, Payload, PrefixMismatch } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
-import { appendTrace, comparison, describeTrace, formatDuration, formatElapsed, formatRemaining, formatTokens, readTraces, TRACE_PATH_LABEL, traceDetails } from "./trace.ts";
+import { countdownStatus, COUNTDOWN_STATUS_KEY, installFooterCountdown } from "./footer-countdown.ts";
+import { appendTrace, comparison, describeTrace, formatDuration, formatRemaining, formatTokens, readTraces, TRACE_PATH_LABEL, traceDetails } from "./trace.ts";
 import type { CompactTrace, TraceEvent, TraceRecord, TraceUsage, Trigger } from "./trace.ts";
 
 interface CapturedRequest {
@@ -61,13 +64,11 @@ function isModelsFile(value: unknown): value is ModelsFile {
 	return isPlainObject(value);
 }
 
-const STATUS_KEY = "cached-compaction";
 const CARD_TYPE = "cached-compaction";
 const PREFIX_MISMATCH = "pi-cached-compaction: request prefix differs from the cached request";
 const BRIDGE_API = "claude-bridge";
 const FORK_REQUEST_HEADER = "x-claude-bridge-fork";
 const EXPIRY_LEAD_MS = 20_000;
-const WARNING_MS = 30_000;
 const RETENTION_MARKER = "PI_CACHED_COMPACTION_RETENTION";
 const INTERACTIVE_OWNER = Symbol.for("pi-cached-compaction.interactive-long-retention");
 
@@ -114,6 +115,12 @@ function applyRetention(preferLong: boolean, interactive: boolean): void {
 	}
 }
 
+// Pi's project settings count only in a trusted project; both readers of the compaction
+// switch apply that one rule, and each handles an unreadable file in its own way.
+function readAutoCompactionOn(ctx: ExtensionContext): boolean {
+	return autoCompactionEnabled(ctx.isProjectTrusted() ? ctx.cwd : undefined);
+}
+
 export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
 
@@ -124,6 +131,11 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	let compactionTrigger: Trigger | undefined;
 	let decision: Extract<TraceRecord, { event: "compact" }> | undefined;
 	let traceError: string | undefined;
+	// The exact status handed to Pi's footer, kept so the wrapped footer can move it to the folder line.
+	let shownStatusText: string | undefined;
+
+	// Read through the namespace so Pi 1.7, which exports no FooterComponent, still loads the add-on.
+	installFooterCountdown(piCodingAgent.FooterComponent, () => shownStatusText);
 
 	const trace = <E extends TraceEvent>(ctx: ExtensionContext, event: E) => {
 		const record = { ...event, at: new Date().toISOString(), session: ctx.sessionManager.getSessionId() };
@@ -171,8 +183,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	const stopTimer = (ctx: ExtensionContext) => {
 		clearInterval(ticker);
 		ticker = undefined;
+		shownStatusText = undefined;
 
-		if (ctx.hasUI) {ctx.ui.setStatus(STATUS_KEY, undefined);}
+		if (ctx.hasUI) {ctx.ui.setStatus(COUNTDOWN_STATUS_KEY, undefined);}
 	};
 
 	const forget = (ctx: ExtensionContext) => {
@@ -190,7 +203,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		let compactionOn: boolean;
 
 		try {
-			compactionOn = autoCompactionEnabled(ctx.isProjectTrusted() ? ctx.cwd : undefined);
+			compactionOn = readAutoCompactionOn(ctx);
 		} catch (error) {
 			return skip(`Pi's settings could not be read: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -247,7 +260,6 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		let expiresAt = first.expiresAt;
 		let lifetimeMs = first.lifetime.ms;
-		let shown: string | undefined;
 		let ticks = 0;
 		let attempted = !compactAtExpiry;
 
@@ -262,11 +274,24 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			}
 
 			const remaining = expiresAt - Date.now();
-			const text = config.countdown === "elapsed" ? formatElapsed(lifetimeMs - remaining, lifetimeMs) : formatRemaining(remaining);
+			let autoCompactionOn: boolean;
 
-			if (ctx.hasUI && text !== shown) {
-				shown = text;
-				ctx.ui.setStatus(STATUS_KEY, remaining <= WARNING_MS ? ctx.ui.theme.fg(remaining > 0 ? "warning" : "dim", text) : text);
+			try {
+				autoCompactionOn = readAutoCompactionOn(ctx);
+			} catch {
+				// Unreadable settings keep the countdown; compactBeforeExpiry reports the failure when it runs.
+				autoCompactionOn = true;
+			}
+
+			const display = countdownStatus(autoCompactionOn, remaining, lifetimeMs, config.countdown);
+
+			if (ctx.hasUI) {
+				const statusText = display.tone === "plain" ? display.text : ctx.ui.theme.fg(display.tone, display.text);
+
+				if (statusText !== shownStatusText) {
+					shownStatusText = statusText;
+					ctx.ui.setStatus(COUNTDOWN_STATUS_KEY, statusText);
+				}
 			}
 
 			if (remaining <= 0) {
