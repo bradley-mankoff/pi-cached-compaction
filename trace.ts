@@ -4,8 +4,19 @@ import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isPlainObject } from "./cached-request.ts";
 
-const TRACE_PATH = join(getAgentDir(), "cached-compaction.jsonl");
-export const TRACE_PATH_LABEL = TRACE_PATH.startsWith(homedir()) ? `~${TRACE_PATH.slice(homedir().length)}` : TRACE_PATH;
+// Resolved on every use, never cached at import: pi applies --agent-dir by setting PI_CODING_AGENT_DIR after
+// modules load, and a test may point the variable at a temporary folder after importing this module.
+function tracePath(): string {
+	return join(getAgentDir(), "cached-compaction.jsonl");
+}
+
+export function tracePathLabel(): string {
+	const path = tracePath();
+	const home = homedir();
+
+	return path.startsWith(home) ? `~${path.slice(home.length)}` : path;
+}
+
 const MAX_TRACE_BYTES = 5_000_000;
 
 export type Trigger = "manual" | "threshold" | "overflow" | "expiry";
@@ -75,20 +86,22 @@ function isTraceRecord(value: unknown): value is TraceRecord {
 }
 
 export function appendTrace(record: TraceRecord): void {
+	const path = tracePath();
+
 	try {
-		if (statSync(TRACE_PATH).size > MAX_TRACE_BYTES) {renameSync(TRACE_PATH, `${TRACE_PATH}.1`);}
+		if (statSync(path).size > MAX_TRACE_BYTES) {renameSync(path, `${path}.1`);}
 	} catch (error) {
 		if (!isErrnoException(error) || error.code !== "ENOENT") {throw error;}
 	}
 
-	appendFileSync(TRACE_PATH, `${JSON.stringify(record)}\n`);
+	appendFileSync(path, `${JSON.stringify(record)}\n`);
 }
 
 export function readTraces(session: string, limit: number): Array<TraceRecord> {
 	let text: string;
 
 	try {
-		text = readFileSync(TRACE_PATH, "utf8");
+		text = readFileSync(tracePath(), "utf8");
 	} catch (error) {
 		if (isErrnoException(error) && error.code === "ENOENT") {return [];}
 
