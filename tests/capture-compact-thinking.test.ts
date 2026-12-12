@@ -212,11 +212,13 @@ test("a captured request sent at high while the session is off compacts at high 
 		assert.ok(compactResult !== undefined && "compaction" in compactResult, "the cached path compacts instead of falling back to Pi");
 		assert.equal(seenReasoning, "high");
 
+		// The trace path follows PI_CODING_AGENT_DIR at write time, so this run's record is the only line in
+		// the temporary folder's trace file, whatever earlier runs wrote elsewhere.
 		const records = readTraces("thinking-seam-session", 10);
 
-		// The trace file is shared across runs: its path binds at import time, before this test redirects
-		// PI_CODING_AGENT_DIR, so stale records for this session survive. Pick this run's record by its temp dir.
-		const compact = records.findLast((record) => record.event === "compact" && record.cwd === dir);
+		assert.equal(records.length, 1);
+		const compact = records[0];
+
 		assert.ok(compact && compact.event === "compact");
 		assert.equal(compact.request?.thinking, "high");
 	} finally {

@@ -15,7 +15,7 @@ import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, piCompact
 import type { CachedPrefix, Payload, PrefixMismatch } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
 import { countdownStatus, COUNTDOWN_STATUS_KEY, installFooterCountdown } from "./footer-countdown.ts";
-import { appendTrace, comparison, describeTrace, formatDuration, formatRemaining, formatTokens, readTraces, TRACE_PATH_LABEL, traceDetails } from "./trace.ts";
+import { appendTrace, comparison, describeTrace, formatDuration, formatRemaining, formatTokens, readTraces, traceDetails, tracePathLabel } from "./trace.ts";
 import type { CompactTrace, TraceEvent, TraceRecord, TraceUsage, Trigger } from "./trace.ts";
 
 interface CapturedRequest {
@@ -145,7 +145,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 
-			if (ctx.hasUI && message !== traceError) {ctx.ui.notify(`pi-cached-compaction could not write ${TRACE_PATH_LABEL}: ${message}`, "warning");}
+			if (ctx.hasUI && message !== traceError) {ctx.ui.notify(`pi-cached-compaction could not write ${tracePathLabel()}: ${message}`, "warning");}
 
 			traceError = message;
 		}
@@ -174,7 +174,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			if (expanded && record.event === "compact") {lines.push(...traceDetails(record).map((detail) => theme.fg("dim", `         ${detail}`)));}
 		}
 
-		if (expanded) {lines.push(theme.fg("dim", `log: ${TRACE_PATH_LABEL}`));}
+		if (expanded) {lines.push(theme.fg("dim", `log: ${tracePathLabel()}`));}
 
 		return new Text(lines.join("\n"), 1, 0);
 	});
@@ -657,7 +657,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 					`cache: ${cache}`,
 					`next compaction: ${next}`,
 					`before expiry: ${config.compactBeforeExpiry ? `on, from ${formatTokens(config.minContextTokens)} tokens of context` : "off"} · retention ${model?.api === BRIDGE_API ? "set by Claude Code" : (process.env.PI_CACHE_RETENTION ?? "short")}`,
-					`log: ${TRACE_PATH_LABEL}`,
+					`log: ${tracePathLabel()}`,
 					"",
 					...log,
 				].join("\n"),
