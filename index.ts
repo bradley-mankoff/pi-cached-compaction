@@ -23,9 +23,10 @@ interface CapturedRequest {
 	payload?: Payload;
 	model: Model<Api>;
 	at: number;
-	// The level the captured request was sent with, read back from its payload. Under a Chain each entry
-	// sets the physical request's level while the session stays off, so the session level would mismatch
-	// the cached prefix. Absent when the payload names no level, and the summary falls back to the session.
+	// The level the captured request was sent with, read back from its payload, or from the assistant
+	// message on claude-bridge, which sends no payload to read. Under a Chain each entry sets the
+	// physical request's level while the session stays off, so the session level would mismatch the
+	// cached prefix. Absent when neither names a level, and the summary falls back to the session.
 	thinkingLevel?: ThinkingLevel;
 }
 
@@ -340,7 +341,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		const candidate = resolveMessageModel(event.message, findModel(ctx)) ?? effectiveModel(ctx, ctx.sessionManager.getBranch());
 
-		if (isChatModel(candidate) && candidate.api === BRIDGE_API) {captured = { transcript, model: candidate, at: Date.now() };}
+		if (isChatModel(candidate) && candidate.api === BRIDGE_API) {captured = { transcript, model: candidate, at: Date.now(), thinkingLevel: event.message.thinkingLevel };}
 	});
 	pi.on("session_start", (_event, ctx) => {
 		applyRetention(config.cacheRetention === "long", ctx.hasUI);

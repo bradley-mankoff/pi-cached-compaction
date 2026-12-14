@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,6 +14,7 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionHandler,
+	MessageStartEvent,
 	RegisteredCommand,
 	SessionBeforeCompactEvent,
 	SessionBeforeCompactResult,
@@ -226,3 +227,186 @@ test("a captured request sent at high while the session is off compacts at high 
 		else {process.env.PI_CODING_AGENT_DIR = before;}
 	}
 });
+
+// Under a Chain the session stays off while each routed request goes out at its Chain entry level.
+// A claude-bridge request sends no payload for before_provider_request to read back, so the level the
+// request went out at travels on the assistant message the bridge turn starts with.
+test("a claude-bridge turn sent at high while the session is off compacts at high through the bridge fork", async () => {
+	const outcome = await compactAfterBridgeTurn(bridgeAssistantMessage("high"), "off");
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+	assert.equal(outcome.reasoning, "high");
+	assert.equal(outcome.traceThinking, "high");
+	assert.equal(outcome.bridgeFork, true);
+});
+
+test("a claude-bridge turn whose message carries no thinking level falls back to the session thinking level", async () => {
+	const outcome = await compactAfterBridgeTurn(bridgeAssistantMessage(), "low");
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+	assert.equal(outcome.reasoning, "low");
+	assert.equal(outcome.traceThinking, "low");
+});
+
+// The assistant message a claude-bridge turn starts with. The two bridge tests build theirs here so
+// they differ only in the level they pass, or pass none for the fallback case.
+function bridgeAssistantMessage(thinkingLevel?: ThinkingLevel): AssistantMessage {
+	const message: AssistantMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: "done" }],
+		timestamp: Date.now(),
+		api: "claude-bridge",
+		provider: "claude-bridge",
+		model: "claude-haiku-5-5",
+		usage: {
+			input: 10,
+			output: 5,
+			cacheRead: 40,
+			cacheWrite: 20,
+			totalTokens: 75,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+	};
+
+	if (thinkingLevel !== undefined) {message.thinkingLevel = thinkingLevel;}
+
+	return message;
+}
+
+// Drives context_with_system, then message_start for the bridge turn, then session_before_compact,
+// and reports what the summary request was asked for. The bridge path sends with the fork header and
+// no payload prefix, so the fake summary provider needs no payload matching.
+async function compactAfterBridgeTurn(
+	assistantMessage: AssistantMessage,
+	sessionLevel: ThinkingLevel,
+): Promise<{ compacted: boolean; reasoning: ThinkingLevel | undefined; traceThinking: string | undefined; bridgeFork: boolean | undefined }> {
+	const dir = mkdtempSync(join(tmpdir(), "cached-compaction-bridge-thinking-"));
+	const before = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+
+	try {
+		const userMessage: AgentMessage = { role: "user", content: "fix the bug", timestamp: 1 };
+
+		const entries = [
+			{ type: "message", id: "u1", parentId: null, timestamp: "", message: userMessage },
+			{ type: "message", id: "a1", parentId: "u1", timestamp: "", message: assistantMessage },
+		] as Array<SessionEntry>;
+
+		const model: Model<Api> | undefined = {
+			api: "claude-bridge",
+			baseUrl: "https://test.example",
+			contextWindow: 100_000,
+			cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+			id: "claude-haiku-5-5",
+			input: ["text"],
+			maxTokens: 10_000,
+			name: "Test Model",
+			promptCache: { short: 300, long: 3600 },
+			provider: "claude-bridge",
+			reasoning: true,
+		};
+
+		const response: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "## Goal\nSummarized." }],
+			api: "claude-bridge",
+			provider: "claude-bridge",
+			model: "claude-haiku-5-5",
+			usage: {
+				input: 0,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 10,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+
+		let seenReasoning: ThinkingLevel | undefined;
+
+		const handlers = new Map<string, ExtensionHandler<ContextWithSystemEvent, ContextEventResult> | ExtensionHandler<MessageStartEvent> | ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>>();
+
+		const ctx = {
+			cwd: dir,
+			hasUI: false,
+			model,
+			sessionManager: {
+				getBranch: (): Array<SessionEntry> => entries,
+				getSessionId: (): string => "bridge-thinking-session",
+				getSessionFile: (): string | undefined => join(dir, "sessions", "bridge-thinking.jsonl"),
+			} as ExtensionContext["sessionManager"],
+			modelRegistry: {
+				find: (_provider: string, _modelId: string): Model<Api> | undefined => model,
+				streamSimple: (_streamModel: Model<Api>, _context: Context, options?: ModelsSimpleStreamOptions) => {
+					seenReasoning = options?.reasoning;
+
+					return { result: () => Promise.resolve(response) };
+				},
+			} as ExtensionContext["modelRegistry"],
+		} as ExtensionContext;
+
+		const pi = {
+			on: (event: string, handler: ExtensionHandler<ContextWithSystemEvent, ContextEventResult> | ExtensionHandler<MessageStartEvent> | ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>): (() => void) => {
+				handlers.set(event, handler);
+
+				return () => {};
+			},
+			getThinkingLevel: (): ThinkingLevel => sessionLevel,
+			registerEntryRenderer: <T>(_customType: string, _renderer: EntryRenderer<T>): void => {},
+			registerCommand: (_name: string, _options: Omit<RegisteredCommand, "name" | "sourceInfo">): void => {},
+			appendEntry: <T>(_customType: string, _data?: T): void => {},
+		} as ExtensionAPI;
+
+		cachedCompaction(pi);
+
+		const contextHandler = handlers.get("context_with_system") as ExtensionHandler<ContextWithSystemEvent, ContextEventResult> | undefined;
+		const messageStartHandler = handlers.get("message_start") as ExtensionHandler<MessageStartEvent> | undefined;
+		const compactHandler = handlers.get("session_before_compact") as ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult> | undefined;
+
+		assert.ok(contextHandler);
+		assert.ok(messageStartHandler);
+		assert.ok(compactHandler);
+
+		await contextHandler({ type: "context_with_system", messages: [userMessage] }, ctx);
+		await messageStartHandler({ type: "message_start", message: assistantMessage }, ctx);
+
+		const compactResult = (await compactHandler(
+			{
+				type: "session_before_compact",
+				preparation: {
+					firstKeptEntryId: "u1",
+					messagesToSummarize: [userMessage],
+					turnPrefixMessages: [],
+					isSplitTurn: false,
+					tokensBefore: 1000,
+					settings: { enabled: true, reserveTokens: 10_000, keepRecentTokens: 1000 },
+					fileOps: { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() },
+				},
+				branchEntries: entries,
+				reason: "manual",
+				willRetry: false,
+				signal: new AbortController().signal,
+			},
+			ctx,
+		)) as SessionBeforeCompactResult | undefined;
+
+		const records = readTraces("bridge-thinking-session", 10);
+		const compact = records[0];
+		const compactRequest = compact?.event === "compact" ? compact.request : undefined;
+
+		return {
+			compacted: compactResult !== undefined && "compaction" in compactResult,
+			reasoning: seenReasoning,
+			traceThinking: compactRequest?.thinking,
+			bridgeFork: compactRequest?.bridgeFork,
+		};
+	} finally {
+		if (before === undefined) {delete process.env.PI_CODING_AGENT_DIR;}
+		else {process.env.PI_CODING_AGENT_DIR = before;}
+
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
