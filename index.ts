@@ -23,9 +23,12 @@ interface CapturedRequest {
 	payload?: Payload;
 	model: Model<Api>;
 	at: number;
-	// The level the captured request was sent with, read back from its payload. Under a Chain each entry
-	// sets the physical request's level while the session stays off, so the session level would mismatch
-	// the cached prefix. Absent when the payload names no level, and the summary falls back to the session.
+	// The level the captured request was sent with, read back from its payload, or from the final
+	// assistant message on claude-bridge, which sends no payload to read: its partial message at
+	// message_start carries no level, and the agent loop stamps it on the final message. Under a
+	// Chain each entry sets the physical request's level while the session stays off, so the session
+	// level would mismatch the cached prefix. Absent when neither names a level, and the summary
+	// falls back to the session.
 	thinkingLevel?: ThinkingLevel;
 }
 
@@ -341,6 +344,20 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const candidate = resolveMessageModel(event.message, findModel(ctx)) ?? effectiveModel(ctx, ctx.sessionManager.getBranch());
 
 		if (isChatModel(candidate) && candidate.api === BRIDGE_API) {captured = { transcript, model: candidate, at: Date.now() };}
+	});
+	// The bridge partial at message_start has no thinkingLevel in real pi; the agent loop stamps the
+	// routed level on the final assistant message, so record it here on the capture made at the start.
+	// A final message with no level leaves the capture as it was, and the summary falls back to the session.
+	// Turn invariant: pi delivers one assistant message_start/message_end pair per turn, in order, and
+	// the capture is made at that turn's start, before its end, so a bridge final message naming the
+	// captured model is that turn's final message; the model check stops any other model's final
+	// message from overwriting the captured turn's level.
+	pi.on("message_end", (event) => {
+		if (!captured || captured.model.api !== BRIDGE_API || event.message.role !== "assistant") {return;}
+
+		if (event.message.api !== BRIDGE_API || event.message.provider !== captured.model.provider || event.message.model !== captured.model.id) {return;}
+
+		if (event.message.thinkingLevel !== undefined) {captured.thinkingLevel = event.message.thinkingLevel;}
 	});
 	pi.on("session_start", (_event, ctx) => {
 		applyRetention(config.cacheRetention === "long", ctx.hasUI);
