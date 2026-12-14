@@ -14,6 +14,8 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionHandler,
+	MessageEndEvent,
+	MessageEndEventResult,
 	MessageStartEvent,
 	RegisteredCommand,
 	SessionBeforeCompactEvent,
@@ -230,8 +232,9 @@ test("a captured request sent at high while the session is off compacts at high 
 
 // Under a Chain the session stays off while each routed request goes out at its Chain entry level.
 // A claude-bridge request sends no payload for before_provider_request to read back, so the level the
-// request went out at travels on the assistant message the bridge turn starts with.
-test("a claude-bridge turn sent at high while the session is off compacts at high through the bridge fork", async () => {
+// request went out at is read from the final assistant message at message_end: the partial message at
+// message_start carries no thinkingLevel, and the agent loop stamps it on the final message.
+test("a claude-bridge turn whose final message is at high while the session is off compacts at high through the bridge fork", async () => {
 	const outcome = await compactAfterBridgeTurn(bridgeAssistantMessage("high"), "off");
 
 	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
@@ -240,7 +243,7 @@ test("a claude-bridge turn sent at high while the session is off compacts at hig
 	assert.equal(outcome.bridgeFork, true);
 });
 
-test("a claude-bridge turn whose message carries no thinking level falls back to the session thinking level", async () => {
+test("a claude-bridge turn whose final message carries no thinking level falls back to the session thinking level", async () => {
 	const outcome = await compactAfterBridgeTurn(bridgeAssistantMessage(), "low");
 
 	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
@@ -248,8 +251,8 @@ test("a claude-bridge turn whose message carries no thinking level falls back to
 	assert.equal(outcome.traceThinking, "low");
 });
 
-// The assistant message a claude-bridge turn starts with. The two bridge tests build theirs here so
-// they differ only in the level they pass, or pass none for the fallback case.
+// A claude-bridge assistant message. The two bridge tests build theirs here so they differ only in
+// the level they pass, or pass none for the fallback case.
 function bridgeAssistantMessage(thinkingLevel?: ThinkingLevel): AssistantMessage {
 	const message: AssistantMessage = {
 		role: "assistant",
@@ -274,11 +277,13 @@ function bridgeAssistantMessage(thinkingLevel?: ThinkingLevel): AssistantMessage
 	return message;
 }
 
-// Drives context_with_system, then message_start for the bridge turn, then session_before_compact,
-// and reports what the summary request was asked for. The bridge path sends with the fork header and
-// no payload prefix, so the fake summary provider needs no payload matching.
+// Drives the real bridge event order: context_with_system, then message_start with a level-less
+// partial assistant message, then message_end with the final assistant message, then
+// session_before_compact, and reports what the summary request was asked for. The bridge path
+// sends with the fork header and no payload prefix, so the fake summary provider needs no
+// payload matching.
 async function compactAfterBridgeTurn(
-	assistantMessage: AssistantMessage,
+	finalMessage: AssistantMessage,
 	sessionLevel: ThinkingLevel,
 ): Promise<{ compacted: boolean; reasoning: ThinkingLevel | undefined; traceThinking: string | undefined; bridgeFork: boolean | undefined }> {
 	const dir = mkdtempSync(join(tmpdir(), "cached-compaction-bridge-thinking-"));
@@ -290,7 +295,7 @@ async function compactAfterBridgeTurn(
 
 		const entries = [
 			{ type: "message", id: "u1", parentId: null, timestamp: "", message: userMessage },
-			{ type: "message", id: "a1", parentId: "u1", timestamp: "", message: assistantMessage },
+			{ type: "message", id: "a1", parentId: "u1", timestamp: "", message: finalMessage },
 		] as Array<SessionEntry>;
 
 		const model: Model<Api> | undefined = {
@@ -327,7 +332,14 @@ async function compactAfterBridgeTurn(
 
 		let seenReasoning: ThinkingLevel | undefined;
 
-		const handlers = new Map<string, ExtensionHandler<ContextWithSystemEvent, ContextEventResult> | ExtensionHandler<MessageStartEvent> | ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>>();
+		// The handlers this helper drives, one per event in the bridge turn order.
+		type BridgeTurnHandler =
+			| ExtensionHandler<ContextWithSystemEvent, ContextEventResult>
+			| ExtensionHandler<MessageStartEvent>
+			| ExtensionHandler<MessageEndEvent, MessageEndEventResult>
+			| ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
+
+		const handlers = new Map<string, BridgeTurnHandler>();
 
 		const ctx = {
 			cwd: dir,
@@ -349,7 +361,7 @@ async function compactAfterBridgeTurn(
 		} as ExtensionContext;
 
 		const pi = {
-			on: (event: string, handler: ExtensionHandler<ContextWithSystemEvent, ContextEventResult> | ExtensionHandler<MessageStartEvent> | ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>): (() => void) => {
+			on: (event: string, handler: BridgeTurnHandler): (() => void) => {
 				handlers.set(event, handler);
 
 				return () => {};
@@ -364,14 +376,17 @@ async function compactAfterBridgeTurn(
 
 		const contextHandler = handlers.get("context_with_system") as ExtensionHandler<ContextWithSystemEvent, ContextEventResult> | undefined;
 		const messageStartHandler = handlers.get("message_start") as ExtensionHandler<MessageStartEvent> | undefined;
+		const messageEndHandler = handlers.get("message_end") as ExtensionHandler<MessageEndEvent, MessageEndEventResult> | undefined;
 		const compactHandler = handlers.get("session_before_compact") as ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult> | undefined;
 
 		assert.ok(contextHandler);
 		assert.ok(messageStartHandler);
+		assert.ok(messageEndHandler);
 		assert.ok(compactHandler);
 
 		await contextHandler({ type: "context_with_system", messages: [userMessage] }, ctx);
-		await messageStartHandler({ type: "message_start", message: assistantMessage }, ctx);
+		await messageStartHandler({ type: "message_start", message: bridgeAssistantMessage() }, ctx);
+		await messageEndHandler({ type: "message_end", message: finalMessage }, ctx);
 
 		const compactResult = (await compactHandler(
 			{
