@@ -39,6 +39,7 @@ type SessionBeforeCompactHandler = ExtensionHandler<SessionBeforeCompactEvent, S
 interface CompactOutcome {
 	compacted: boolean;
 	reasoning: ThinkingLevel | undefined;
+	maxTokens: number | undefined;
 	records: Array<TraceRecord>;
 }
 
@@ -57,10 +58,11 @@ interface HarnessOptions {
 	assistantMessage: AssistantMessage;
 	sessionLevel: ThinkingLevel;
 	sessionId: string;
+	summaryStopReason?: AssistantMessage["stopReason"];
 	onSummaryRequest?: (options: ModelsSimpleStreamOptions | undefined, model: Model<Api>) => void;
 }
 
-function testModel(api: Api, provider: string, id: string): Model<Api> {
+function testModel(api: Api, provider: string, id: string, maxTokens = 10_000): Model<Api> {
 	return {
 		api,
 		baseUrl: "https://test.example",
@@ -68,7 +70,7 @@ function testModel(api: Api, provider: string, id: string): Model<Api> {
 		cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
 		id,
 		input: ["text"],
-		maxTokens: 10_000,
+		maxTokens,
 		name: "Test Model",
 		promptCache: { short: 300, long: 3600 },
 		provider,
@@ -78,8 +80,8 @@ function testModel(api: Api, provider: string, id: string): Model<Api> {
 
 // The claude-bridge model every bridge scenario sends through, named once so a scenario differs
 // only where it passes a different id, for the other-model final message.
-function bridgeModel(id = "claude-haiku-5-5"): Model<Api> {
-	return testModel("claude-bridge", "claude-bridge", id);
+function bridgeModel(id = "claude-haiku-5-5", maxTokens = 10_000): Model<Api> {
+	return testModel("claude-bridge", "claude-bridge", id, maxTokens);
 }
 
 // An assistant reply for the given model, as it sits in the session entries. The bridge scenarios
@@ -143,11 +145,12 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 				totalTokens: 10,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason: "stop",
+			stopReason: options.summaryStopReason ?? "stop",
 			timestamp: Date.now(),
 		};
 
 		let seenReasoning: ThinkingLevel | undefined;
+		let seenMaxTokens: number | undefined;
 		let contextHandler: ContextHandler | undefined;
 		let beforeProviderRequestHandler: BeforeProviderRequestHandler | undefined;
 		let messageStartHandler: MessageStartHandler | undefined;
@@ -191,6 +194,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 				find: (_provider: string, _modelId: string): Model<Api> | undefined => options.model,
 				streamSimple: (streamModel: Model<Api>, _context: Context, streamOptions?: ModelsSimpleStreamOptions) => {
 					seenReasoning = streamOptions?.reasoning;
+					seenMaxTokens = streamOptions?.maxTokens;
 					options.onSummaryRequest?.(streamOptions, streamModel);
 
 					return { result: () => Promise.resolve(response) };
@@ -251,6 +255,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 				return {
 					compacted: compactResult !== undefined && "compaction" in compactResult,
 					reasoning: seenReasoning,
+					maxTokens: seenMaxTokens,
 					records,
 				};
 			},
@@ -334,6 +339,27 @@ test("a captured request sent at high while the session is off compacts at high 
 	assert.equal(compact.request?.thinking, "high");
 });
 
+// The harness sets reserveTokens to 10,000 and this model allows 32,000 output tokens, so the old
+// cap of 0.8 times reserveTokens (8,000) is below the model's own limit: a summary request that
+// still capped itself would show 8,000 here instead of no limit of its own.
+test("the summary request on the payload path carries no output limit of its own and compacts from the cache", async () => {
+	const outcome = await compactOnPayloadPath();
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+	assert.equal(outcome.maxTokens, undefined);
+});
+
+test("a summary that ends on length still falls back with the summary hit the output limit", async () => {
+	const outcome = await compactOnPayloadPath("length");
+
+	assert.equal(outcome.compacted, false);
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "the summary hit the output limit");
+});
+
 // Under a Chain the session stays off while each routed request goes out at its Chain entry level.
 // A claude-bridge request sends no payload for before_provider_request to read back, so the level the
 // request went out at is read from the final assistant message at message_end: the partial message at
@@ -358,11 +384,9 @@ test("a claude-bridge turn whose final message carries no thinking level falls b
 // The level comes only from the final message: a partial that somehow carries one at
 // message_start must not be captured, so a level-less final still falls back to the session.
 test("a claude-bridge partial carrying a level does not set the captured level when the final message carries none", async () => {
-	const outcome = await compactAfterBridgeTurn(
-		assistantMessage(bridgeModel()),
-		"low",
-		assistantMessage(bridgeModel(), "high"),
-	);
+	const outcome = await compactAfterBridgeTurn(assistantMessage(bridgeModel()), "low", {
+		partialMessage: assistantMessage(bridgeModel(), "high"),
+	});
 
 	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
 	assert.equal(outcome.reasoning, "low");
@@ -379,6 +403,43 @@ test("a claude-bridge final message from another model does not overwrite the ca
 	assert.equal(outcome.traceThinking, "low");
 });
 
+test("the summary request on the claude-bridge path carries no output limit of its own and compacts through the fork", async () => {
+	const model = bridgeModel("claude-haiku-5-5", 32_000);
+	const outcome = await compactAfterBridgeTurn(assistantMessage(model, "high"), "off", { model });
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+	assert.equal(outcome.bridgeFork, true);
+	assert.equal(outcome.maxTokens, undefined);
+});
+
+// Drives the payload path: a captured request with a plain Anthropic-style payload, then a
+// compaction whose fake provider re-encodes the summary request with the captured user turn
+// first and the summary instruction after it, so the rebuilt prefix matches the captured one.
+// The model allows 32,000 output tokens against the harness's 10,000 reserveTokens.
+async function compactOnPayloadPath(summaryStopReason?: AssistantMessage["stopReason"]): Promise<CompactOutcome> {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const model = testModel("anthropic-messages", "test", "m", 32_000);
+
+	return withCompactionHarness(
+		{
+			model,
+			assistantMessage: assistantMessage(model),
+			sessionLevel: "low",
+			sessionId: "uncapped-payload-session",
+			summaryStopReason,
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+}
+
 // Drives the real bridge event order: context_with_system, then message_start with the partial
 // assistant message, then message_end with the final assistant message, then
 // session_before_compact, and reports what the summary request was asked for. The bridge path
@@ -388,11 +449,14 @@ test("a claude-bridge final message from another model does not overwrite the ca
 async function compactAfterBridgeTurn(
 	finalMessage: AssistantMessage,
 	sessionLevel: ThinkingLevel,
-	partialMessage: AssistantMessage = assistantMessage(bridgeModel()),
-): Promise<{ compacted: boolean; reasoning: ThinkingLevel | undefined; traceThinking: string | undefined; bridgeFork: boolean | undefined }> {
+	options: { model?: Model<Api>; partialMessage?: AssistantMessage } = {},
+): Promise<{ compacted: boolean; reasoning: ThinkingLevel | undefined; maxTokens: number | undefined; traceThinking: string | undefined; bridgeFork: boolean | undefined }> {
+	const model = options.model ?? bridgeModel();
+	const partialMessage = options.partialMessage ?? assistantMessage(model);
+
 	return withCompactionHarness(
 		{
-			model: bridgeModel(),
+			model,
 			assistantMessage: finalMessage,
 			sessionLevel,
 			sessionId: "bridge-thinking-session",
@@ -409,6 +473,7 @@ async function compactAfterBridgeTurn(
 			return {
 				compacted: outcome.compacted,
 				reasoning: outcome.reasoning,
+				maxTokens: outcome.maxTokens,
 				traceThinking: compactRequest?.thinking,
 				bridgeFork: compactRequest?.bridgeFork,
 			};

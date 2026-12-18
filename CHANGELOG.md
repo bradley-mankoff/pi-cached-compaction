@@ -6,6 +6,9 @@
 - **Countdown on the folder line** — The cache countdown now draws at the right end of the footer's first line, opposite the model name on the line below, instead of on a line of its own under the token stats. When Pi's automatic compaction is off, that slot reads `auto-compact off` in the warning colour instead of counting down to a compaction that will not run.
 - **Elapsed countdown** — Set `countdown: "elapsed"` to show how long the session has been idle against the cache's lifetime, `⏱ 12m/29m`, in whole minutes, instead of the time left. The default stays `"remaining"`.
 
+### Changed
+- **No output cap on the summary request** — The summary request no longer caps its own output at a share of Pi's `reserveTokens` (13,107 tokens by default); it sets no limit of its own, so pi-ai applies the model's own `maxTokens`, fitted to the room left in the context window, as Pi's own compaction does. A model that thinks at length before writing, such as DeepSeek at high or max thinking, now finishes its summary instead of stopping on the output limit and cancelling or falling back from a compaction.
+
 ## [0.2.0] - 2026-10-23
 
 ### Highlights
