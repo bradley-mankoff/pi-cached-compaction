@@ -497,9 +497,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const sent = [...request.transcript, ...trailing, instruction];
 		let response: AssistantMessage;
 
+		// No output limit of the add-on's own: pi-ai then applies the model's maxTokens, fitted to the
+		// room left in the context window, as Pi's own compaction does. Capping at a share of
+		// reserveTokens would stop a model that thinks at length (such as DeepSeek at high or max
+		// thinking) on "length" before it writes the summary.
 		const streamOptions: ModelsSimpleStreamOptions = {
 			reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
-			maxTokens: Math.min(Math.floor(0.8 * preparation.settings.reserveTokens), request.model.maxTokens > 0 ? request.model.maxTokens : Infinity),
 			sessionId: ctx.sessionManager.getSessionId(),
 			signal: AbortSignal.any([event.signal, controller.signal]),
 		};
