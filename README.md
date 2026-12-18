@@ -202,6 +202,8 @@ So the instruction quotes the first kept message as the model sees it (and says 
 
 **Tools during the summary.** On the `openai` provider, the summary request sets `tool_choice: "none"`, which OpenAI keeps out of the cached prefix. Elsewhere changing it costs cache (on Anthropic it drops the message cache), so the model sees your tools and is told not to call them. If it calls one anyway, Pi's own compaction runs. In my tests no model tried.
 
+**How much the summary may write.** The summary request sets no output limit of its own, so pi-ai applies the model's `maxTokens`, fitted to the room left in the context window — the same limit Pi's own compaction gets. A model that thinks at length before writing, such as DeepSeek at high or max thinking, therefore finishes its summary instead of stopping on a limit this extension used to set at a share of `reserveTokens`.
+
 ## Limitations
 
 - Without a known cache lifetime, the extension can't tell a cold cache from a warm one. A compaction after a long break then pays to rewrite the whole session. Declare a lifetime with Pi's `modelOverrides.promptCache`, or, for GPT on opencode-go, run `/cached-compaction cache-flag`.
