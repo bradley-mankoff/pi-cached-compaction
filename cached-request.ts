@@ -20,6 +20,8 @@ export interface CachedPrefix {
 	key: string;
 }
 
+export function isPlainObject(value: PayloadValue): value is Payload;
+export function isPlainObject(value: unknown): value is Payload;
 export function isPlainObject(value: unknown): value is Payload {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -231,7 +233,7 @@ function isTrailingEffort(item: unknown): item is Payload {
 export function withSharedPrefixCache(payload: Payload, cacheKey: string) {
 	const input = payload.input;
 
-	if (!isString(payload.prompt_cache_key) || !isPlainObject(payload.prompt_cache_options) || !Array.isArray(input)) {return payload;}
+	if (!isString(payload.prompt_cache_key) || !Array.isArray(input)) {return payload;}
 
 	const [first, ...rest] = input;
 
@@ -243,9 +245,124 @@ export function withSharedPrefixCache(payload: Payload, cacheKey: string) {
 }
 
 export function withKimiLongCache(payload: Payload) {
-	if (payload.prompt_cache_retention !== "24h" || "prompt_cache_options" in payload) {return payload;}
+	if ("prompt_cache_options" in payload) {return payload;}
 
 	return { ...payload, prompt_cache_options: { mode: "implicit", ttl: "1h" } };
+}
+
+// Rewrites the ttl of every marker object under `key`, nested anywhere in the payload, and returns
+// the payload unchanged, by reference, when no marker needs the new ttl.
+function withMarkerTtl(payload: Payload, key: string, ttl: "1h"): Payload {
+	const rewrite = (value: PayloadValue): PayloadValue => {
+		if (Array.isArray(value)) {
+			let changed = false;
+
+			const items = value.map((item) => {
+				const next = rewrite(item);
+
+				if (next !== item) {changed = true;}
+
+				return next;
+			});
+
+			return changed ? items : value;
+		}
+
+		if (!isPlainObject(value)) {return value;}
+
+		let changed = false;
+		const next: Payload = {};
+
+		for (const [field, marker] of Object.entries(value)) {
+			if (field === key && isPlainObject(marker) && marker.ttl !== ttl) {
+				next[field] = { ...marker, ttl };
+				changed = true;
+				continue;
+			}
+
+			const rewritten = rewrite(marker);
+
+			if (rewritten !== marker) {changed = true;}
+
+			next[field] = rewritten;
+		}
+
+		return changed ? next : value;
+	};
+
+	const rewritten = rewrite(payload);
+
+	return isPlainObject(rewritten) ? rewritten : payload;
+}
+
+export interface CacheLifetime {
+	/** The lifetime this session chose at its start. */
+	retention: "short" | "long";
+	/** Whether the model may use the longer lifetime (cache-state supportsLongCache). */
+	supportsLong: boolean;
+	/** The prompt_cache_key Pi sends for this session, or undefined when the model disables it. */
+	sessionKey: string | undefined;
+	/** Whether the model takes prompt_cache_options instead of prompt_cache_retention. */
+	explicitPromptCache: boolean;
+	/** Whether the request goes to OpenAI's own endpoint signed in with ChatGPT, which rejects the Responses cache fields. */
+	chatGptSignIn: boolean;
+	/** Whether the model is Kimi K3 on Moonshot, which has its own 1-hour cache option. */
+	kimiOnMoonshot: boolean;
+}
+
+// The fields Pi's resolveCacheRetention sets for a long session, per API: the cache_control ttl on
+// Anthropic-style markers (anthropic-messages and Chat Completions), Bedrock's cachePoint ttl,
+// Responses' prompt_cache_options or prompt_cache_retention, Chat Completions'
+// prompt_cache_retention and prompt_cache_key, and pi-messages' options.cacheRetention. The add-on
+// no longer writes PI_CACHE_RETENTION, so Pi builds every request short; this puts the session's
+// own choice back on it. A short session, or a model that opted out, is left exactly as Pi built
+// it: Pi's own compat rule already kept its fields short, and a PI_CACHE_RETENTION you set
+// yourself stays untouched. ChatGPT sign-in on OpenAI's endpoint keeps Pi's request too, because
+// that API rejects the Responses cache fields.
+export function withCacheLifetime(payload: Payload, api: string, lifetime: CacheLifetime): Payload {
+	if (lifetime.retention !== "long" || !lifetime.supportsLong) {return payload;}
+
+	// Pi writes its cache_control markers from the process environment when it builds a request.
+	let next = withMarkerTtl(payload, "cache_control", "1h");
+
+	// Bedrock marks its cache with cachePoint objects instead of cache_control.
+	next = withMarkerTtl(next, "cachePoint", "1h");
+
+	if (api === "openai-responses") {
+		if (!lifetime.chatGptSignIn) {next = withResponsesLifetime(next, lifetime.explicitPromptCache);}
+	} else if (api === "openai-completions") {next = withCompletionsLifetime(next, lifetime.sessionKey);}
+	else if (api === "pi-messages") {next = withPiMessagesLifetime(next);}
+
+	// Kimi K3 on Moonshot takes its own 1-hour option alongside the OpenAI fields.
+	if (lifetime.kimiOnMoonshot) {next = withKimiLongCache(next);}
+
+	return next;
+}
+
+function withResponsesLifetime(payload: Payload, explicit: boolean): Payload {
+	const { prompt_cache_retention: _retention, prompt_cache_options: _options, ...rest } = payload;
+
+	// GPT-5.6+ takes an explicit per-request option, and older models take retention.
+	return explicit ? { ...rest, prompt_cache_options: { ttl: "30m" } } : { ...rest, prompt_cache_retention: "24h" };
+}
+
+function withCompletionsLifetime(payload: Payload, sessionKey: string | undefined): Payload {
+	let next: Payload = { ...payload, prompt_cache_retention: "24h" };
+
+	// In a long session Pi also sends the session key to hosts other than OpenAI's own.
+	if (next.prompt_cache_key === undefined && sessionKey !== undefined) {next = { ...next, prompt_cache_key: sessionKey };}
+
+	return next;
+}
+
+// pi-messages maps PI_CACHE_RETENTION=long to options.cacheRetention, and the add-on no longer
+// sets it. Put the session's choice back without overriding an option already on the request.
+function withPiMessagesLifetime(payload: Payload): Payload {
+	const options = payload.options;
+
+	if (!isPlainObject(options) || options.cacheRetention !== undefined) {return payload;}
+
+	return { ...payload, options: { ...options, cacheRetention: "long" } };
 }
 
 export function summaryPayload(

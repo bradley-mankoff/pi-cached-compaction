@@ -93,7 +93,7 @@ Add a `cachedCompaction` key to `~/.pi/agent/settings.json`. Project settings fi
 | `compactBeforeExpiry` | `true` | compact 20 s before the cache expires, when idle |
 | `minContextTokens` | `140000` | the smallest context worth compacting before expiry |
 | `countdown` | `"remaining"` | `"elapsed"` shows idle time over the cache lifetime, `⏱ 12m/29m`, instead of the time left |
-| `cacheRetention` | `"long"` | ask for the longer cache in interactive sessions (2× writes on Anthropic and Kimi); `"short"` keeps Pi's default |
+| `cacheRetention` | `"long"` | give interactive sessions the longer cache lifetime (2× writes on Anthropic and Kimi); `"short"` keeps Pi's default |
 
 ```json
 {
@@ -116,7 +116,7 @@ Otherwise it does nothing and the cache cools. Models without a [countdown](#wha
 
 The threshold is in tokens rather than percent because rewriting an expired cache costs in proportion to its size, and on 1M-token models a percentage would almost never trigger.
 
-**The longer cache.** A 5-minute cache expires during most breaks, so in interactive sessions the extension asks for the longer one (`PI_CACHE_RETENTION=long`) unless you've set that variable yourself. That's 1 hour instead of 5 minutes on Anthropic and Kimi K3, and a 12-hour shared system prompt on GPT-5.6 and later (see [Providers](#providers)). It isn't free: writing a 1-hour cache costs 2× the input price, instead of 1.25× on Anthropic and 1× on Kimi, though reads cost the same. Headless runs (`pi -p`, JSON mode, subagent processes) keep the short cache, since nobody pauses there. The choice is made once per session, because moving a cache up a tier means writing all of it again.
+**The longer cache.** A 5-minute cache expires during most breaks, so in interactive sessions the extension puts the longer lifetime on that session's requests, unless you've set `PI_CACHE_RETENTION` yourself. That's 1 hour instead of 5 minutes on Anthropic, Kimi K3 and Bedrock, OpenAI's longer retention fields on Responses and Chat Completions models that take them, a 1-hour option on Radius's `pi-messages` models, and a 12-hour shared system prompt on GPT-5.6 and later (see [Providers](#providers)). It isn't free: writing a 1-hour cache costs 2× the input price, instead of 1.25× on Anthropic and 1× on Kimi, though reads cost the same. Headless runs (`pi -p`, JSON mode, subagent processes) keep the short cache, since nobody pauses there. Each session chooses at its start and the choice stays on its own requests, so a later session in the same process never inherits it, and the extension never writes `PI_CACHE_RETENTION`. The choice is made once per session, because moving a cache up a tier means writing all of it again.
 
 ## Providers
 
@@ -125,12 +125,12 @@ The threshold is in tokens rather than percent because rewriting an expired cach
 | Claude via pi-claude-bridge | yes, on a copy of the Claude Code conversation | yes, 1 hour | Claude Code decides |
 | Anthropic API | yes | yes, 1 hour | 1 hour instead of 5 minutes |
 | Claude on opencode-go | yes | yes, 1 hour | 1 hour instead of 5 minutes |
-| GPT-5.6+ on `openai` | yes, not tested live yet | yes, 30 minutes | 12-hour shared system prompt |
+| GPT-5.6+ on `openai` | yes, not tested live yet | yes, 30 minutes | 12-hour shared system prompt, except with ChatGPT sign-in |
 | GPT-5.6+ on opencode-go | yes | after `/cached-compaction cache-flag` (below) | after `cache-flag` |
 | Kimi K3 on `moonshotai` and `moonshotai-cn` | yes, not tested live yet | yes, 5 minutes or 1 hour | 1 hour instead of 5 minutes |
-| Other Responses and Chat Completions APIs | yes | only with a declared lifetime (`modelOverrides.promptCache`) | the provider's own |
+| Other Responses and Chat Completions APIs | yes | only with a declared lifetime (`modelOverrides.promptCache`) | OpenAI's longer retention where the model supports it |
 | `openai-codex` (ChatGPT sign-in) | yes, not tested live yet | no, there's no documented lifetime | no |
-| Google and others | no, Pi's compaction runs | no | no |
+| Google and others | no, Pi's compaction runs | no | no, except `pi-messages` (Radius), which gets 1 hour |
 
 **Claude through pi-claude-bridge.** These models run in Claude Code, so there's no HTTP payload for the extension to compare. Instead it sends the summary request with the bridge's `x-claude-bridge-fork: 1` header. The bridge runs it on a temporary copy of the live Claude Code conversation, which reads its cache, and then deletes the copy. The live conversation is only read. A bridge without fork support runs the request as a one-shot: the summary still works without the cache hit, and the card shows that. Claude Code keeps any tool result over about 50 KB as a file with a 2 KB preview, so for those the summary sees the preview, the same as the live model did.
 

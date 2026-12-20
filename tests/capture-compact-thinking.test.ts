@@ -21,7 +21,9 @@ import type {
 	SessionBeforeCompactEvent,
 	SessionBeforeCompactResult,
 	SessionEntry,
+	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
+import { isPlainObject } from "../cached-request.ts";
 import cachedCompaction from "../index.ts";
 import { readTraces } from "../trace.ts";
 import type { TraceRecord } from "../trace.ts";
@@ -35,6 +37,8 @@ type MessageStartHandler = ExtensionHandler<MessageStartEvent>;
 type MessageEndHandler = ExtensionHandler<MessageEndEvent, MessageEndEventResult>;
 
 type SessionBeforeCompactHandler = ExtensionHandler<SessionBeforeCompactEvent, SessionBeforeCompactResult>;
+
+type SessionStartHandler = ExtensionHandler<SessionStartEvent>;
 
 interface CompactOutcome {
 	compacted: boolean;
@@ -50,6 +54,7 @@ interface CompactionHarness {
 	beforeProviderRequestHandler: BeforeProviderRequestHandler;
 	messageStartHandler: MessageStartHandler;
 	messageEndHandler: MessageEndHandler;
+	sessionStartHandler: SessionStartHandler;
 	compact: () => Promise<CompactOutcome>;
 }
 
@@ -59,6 +64,7 @@ interface HarnessOptions {
 	sessionLevel: ThinkingLevel;
 	sessionId: string;
 	summaryStopReason?: AssistantMessage["stopReason"];
+	hasUI?: boolean;
 	onSummaryRequest?: (options: ModelsSimpleStreamOptions | undefined, model: Model<Api>) => void;
 }
 
@@ -156,15 +162,17 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 		let messageStartHandler: MessageStartHandler | undefined;
 		let messageEndHandler: MessageEndHandler | undefined;
 		let sessionBeforeCompactHandler: SessionBeforeCompactHandler | undefined;
+		let sessionStartHandler: SessionStartHandler | undefined;
 
 		function testOn(event: "context_with_system", handler: ContextHandler): () => void;
 		function testOn(event: "before_provider_request", handler: BeforeProviderRequestHandler): () => void;
 		function testOn(event: "message_start", handler: MessageStartHandler): () => void;
 		function testOn(event: "message_end", handler: MessageEndHandler): () => void;
 		function testOn(event: "session_before_compact", handler: SessionBeforeCompactHandler): () => void;
+		function testOn(event: "session_start", handler: SessionStartHandler): () => void;
 		function testOn(
 			event: string,
-			handler: ContextHandler | BeforeProviderRequestHandler | MessageStartHandler | MessageEndHandler | SessionBeforeCompactHandler,
+			handler: ContextHandler | BeforeProviderRequestHandler | MessageStartHandler | MessageEndHandler | SessionBeforeCompactHandler | SessionStartHandler,
 		): () => void {
 			if (event === "context_with_system") {
 				contextHandler = handler as ContextHandler;
@@ -176,6 +184,8 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 				messageEndHandler = handler as MessageEndHandler;
 			} else if (event === "session_before_compact") {
 				sessionBeforeCompactHandler = handler as SessionBeforeCompactHandler;
+			} else if (event === "session_start") {
+				sessionStartHandler = handler as SessionStartHandler;
 			}
 
 			return () => {};
@@ -183,7 +193,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 
 		const ctx = {
 			cwd: dir,
-			hasUI: false,
+			hasUI: options.hasUI ?? false,
 			model: options.model,
 			sessionManager: {
 				getBranch: (): Array<SessionEntry> => entries,
@@ -192,6 +202,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 			} as ExtensionContext["sessionManager"],
 			modelRegistry: {
 				find: (_provider: string, _modelId: string): Model<Api> | undefined => options.model,
+				isUsingOAuth: (_model: Model<Api>): boolean => false,
 				streamSimple: (streamModel: Model<Api>, _context: Context, streamOptions?: ModelsSimpleStreamOptions) => {
 					seenReasoning = streamOptions?.reasoning;
 					seenMaxTokens = streamOptions?.maxTokens;
@@ -201,6 +212,16 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 				},
 			} as ExtensionContext["modelRegistry"],
 		} as ExtensionContext;
+
+		if (ctx.hasUI) {
+			Object.defineProperty(ctx, "ui", {
+				value: {
+					setStatus: (): void => {},
+					notify: (): void => {},
+					theme: { fg: (_tone: string, text: string): string => text },
+				},
+			});
+		}
 
 		const pi = {
 			on: testOn,
@@ -217,6 +238,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 		assert.ok(messageStartHandler);
 		assert.ok(messageEndHandler);
 		assert.ok(sessionBeforeCompactHandler);
+		assert.ok(sessionStartHandler);
 
 		const compactHandler = sessionBeforeCompactHandler;
 
@@ -227,6 +249,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 			beforeProviderRequestHandler,
 			messageStartHandler,
 			messageEndHandler,
+			sessionStartHandler,
 			compact: async (): Promise<CompactOutcome> => {
 				const compactResult = (await compactHandler(
 					{
@@ -480,3 +503,40 @@ async function compactAfterBridgeTurn(
 		},
 	);
 }
+
+// The summary request goes through modelRegistry.streamSimple, which before_provider_request
+// never sees. In a long session the captured prefix carries the 1-hour ttl, so the summary
+// request's own onPayload must put the same lifetime on the payload it builds: otherwise it
+// sends Pi's 5-minute markers under a 1-hour prefix.
+test("the add-on's summary request carries the session's cache lifetime", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] };
+	const summaryTurn = { role: "user", content: [{ type: "text", text: "summarize the above", cache_control: { type: "ephemeral" } }] };
+	const model = testModel("anthropic-messages", "test", "m", 32_000);
+	let sent: unknown;
+
+	const outcome = await withCompactionHarness(
+		{
+			model,
+			assistantMessage: assistantMessage(model),
+			sessionLevel: "low",
+			sessionId: "summary-lifetime-session",
+			hasUI: true,
+			onSummaryRequest: (streamOptions, streamModel) => {
+				sent = streamOptions?.onPayload?.({ model: "m", messages: [userTurn, summaryTurn] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.sessionStartHandler({ type: "session_start", reason: "startup" }, harness.ctx);
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.ok(outcome.compacted, "the rewritten summary request still matches the captured prefix");
+	assert.ok(isPlainObject(sent));
+	const messages = sent.messages;
+	assert.ok(Array.isArray(messages));
+	assert.deepEqual(messages[1], { role: "user", content: [{ type: "text", text: "summarize the above", cache_control: { type: "ephemeral", ttl: "1h" } }] });
+});

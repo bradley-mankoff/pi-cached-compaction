@@ -4,6 +4,11 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isPlainObject } from "./cached-request.ts";
 
 const REPORTED_TIER_SECONDS = { short: 300, long: 3600 } as const;
+
+// The prompt cache lifetime a session asks for. Chosen once at the session's start, so two
+// sessions in one process can differ.
+export type CacheRetention = "short" | "long";
+
 const OPENAI_MIN_LIFETIME_SECONDS = 1800;
 const KIMI_TTL_SECONDS = { short: 300, long: 3600 } as const;
 
@@ -82,6 +87,19 @@ function isLongCacheRetentionCompat(value: unknown): value is LongCacheRetention
 	return isPlainObject(value) && typeof value.supportsLongCacheRetention === "boolean";
 }
 
+interface PromptCacheKeyCompat {
+	promptCacheKeyMode?: "auto" | "enabled" | "disabled";
+}
+
+function isPromptCacheKeyCompat(value: unknown): value is PromptCacheKeyCompat {
+	return isPlainObject(value) && typeof value.promptCacheKeyMode === "string";
+}
+
+// Whether the model turns prompt_cache_key off, for proxies that reject the field.
+export function promptCacheKeyDisabled(model: Model<Api>): boolean {
+	return isPromptCacheKeyCompat(model.compat) && model.compat.promptCacheKeyMode === "disabled";
+}
+
 // pi 1.8 registers virtual (chain) models under this api, while pi 1.3 has no virtual models at all,
 // so the add-on detects them by the api string instead of importing pi's isVirtualModel and stays loadable on both.
 export const VIRTUAL_MODEL_API = "pi-virtual";
@@ -130,6 +148,36 @@ export function isKimiOnMoonshot(model: Model<Api>): boolean {
 	return model.api === "openai-completions" && /^https:\/\/api\.moonshot\.(ai|cn)\//.test(model.baseUrl) && model.id.startsWith("kimi-k3");
 }
 
+// Whether Pi would give this model the longer cache. Pi decides per API (pi-ai
+// anthropic-messages.js, openai-responses.js, openai-completions.js): Anthropic and Responses
+// models get it unless their compat opts out, Chat Completions models are auto-detected from the
+// provider and URL unless compat says otherwise, Bedrock has no such gate, and pi-messages maps
+// it straight to options.cacheRetention. An explicit compat value always wins, and false always
+// means the short cache, so the countdown and the request agree on what this session asked for.
+export function supportsLongCache(model: Model<Api>): boolean {
+	const declared = isLongCacheRetentionCompat(model.compat) ? model.compat.supportsLongCacheRetention : undefined;
+
+	if (declared !== undefined) {return declared;}
+
+	if (model.api === "openai-completions") {return detectsLongCache(model);}
+
+	return model.api === "anthropic-messages" || model.api === "openai-responses" || model.api === "bedrock-converse-stream" || model.api === "pi-messages";
+}
+
+// pi-ai's auto-detection for Chat Completions when a model declares nothing: these hosts keep
+// no long cache (openai-completions.js detectCompat in pi-ai 1.10).
+function detectsLongCache(model: Model<Api>): boolean {
+	const url = model.baseUrl ?? "";
+
+	return !(
+		model.provider === "together" || url.includes("api.together.ai") || url.includes("api.together.xyz") ||
+		model.provider === "cloudflare-workers-ai" || url.includes("api.cloudflare.com") ||
+		model.provider === "cloudflare-ai-gateway" || url.includes("gateway.ai.cloudflare.com") ||
+		model.provider === "nvidia" || url.includes("integrate.api.nvidia.com") ||
+		model.provider === "ant-ling" || url.includes("api.ant-ling.com")
+	);
+}
+
 export interface CacheState {
 	lifetime?: { ms: number; source: string };
 	cached: boolean;
@@ -137,7 +185,7 @@ export interface CacheState {
 	replied: boolean;
 }
 
-export function cacheState(model: Model<Api>, entries: Array<SessionEntry>): CacheState {
+export function cacheState(model: Model<Api>, entries: Array<SessionEntry>, retention: CacheRetention): CacheState {
 	let refreshedAt: number | undefined;
 	let reported: "short" | "long" | undefined;
 	let replied = false;
@@ -161,7 +209,7 @@ export function cacheState(model: Model<Api>, entries: Array<SessionEntry>): Cac
 		}
 	}
 
-	const tier = reported ?? (process.env.PI_CACHE_RETENTION === "long" ? "long" : "short");
+	const tier = reported ?? retention;
 	const declared = model.promptCache?.[tier];
 	const builtin = builtinLifetimeSeconds(model, tier);
 	let lifetime: CacheState["lifetime"];
@@ -171,7 +219,7 @@ export function cacheState(model: Model<Api>, entries: Array<SessionEntry>): Cac
 	else if (reported) {lifetime = { ms: REPORTED_TIER_SECONDS[reported] * 1000, source: "reported by the provider" };}
 	else if (hasExplicitPromptCache(model)) {lifetime = { ms: OPENAI_MIN_LIFETIME_SECONDS * 1000, source: "OpenAI's minimum" };}
 	else if (isKimiOnMoonshot(model)) {
-		const long = process.env.PI_CACHE_RETENTION === "long" && (!isLongCacheRetentionCompat(model.compat) || model.compat.supportsLongCacheRetention !== false);
+		const long = retention === "long" && supportsLongCache(model);
 		lifetime = { ms: KIMI_TTL_SECONDS[long ? "long" : "short"] * 1000, source: long ? "Kimi's 1-hour option" : "Kimi's default" };
 	}
 
