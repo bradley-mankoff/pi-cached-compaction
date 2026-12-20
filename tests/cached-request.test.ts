@@ -160,19 +160,22 @@ test("GPT long retention caches the system prompt for 12 hours under the project
 	const uncached = { model: "gpt-6-luna", input: request.input };
 	assert.equal(withSharedPrefixCache(uncached, "pi-project"), uncached);
 	const noOptions = { model: "gpt-6-luna", prompt_cache_key: "session-1", input: request.input };
-	assert.equal(withSharedPrefixCache(noOptions, "pi-project"), noOptions);
+	assert.deepEqual(withSharedPrefixCache(noOptions, "pi-project"), {
+		model: "gpt-6-luna",
+		prompt_cache_key: "pi-project",
+		input: [{ role: "developer", content: [{ type: "input_text", text: "You are Pi.", prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } }] }, turn],
+	});
 });
 
-test("a Kimi request gets the 1-hour cache option only when Pi asked for its longer cache", () => {
+test("a Kimi request gets the 1-hour cache option, and keeps options it already has", () => {
 	const messages = [{ role: "user", content: "hi" }];
-	assert.deepEqual(withKimiLongCache({ model: "kimi-k3", messages, prompt_cache_retention: "24h" }), {
+	assert.deepEqual(withKimiLongCache({ model: "kimi-k3", messages }), {
 		model: "kimi-k3",
 		messages,
-		prompt_cache_retention: "24h",
 		prompt_cache_options: { mode: "implicit", ttl: "1h" },
 	});
-	const short = { model: "kimi-k3", messages };
-	assert.equal(withKimiLongCache(short), short);
+	const already = { model: "kimi-k3", messages, prompt_cache_options: { mode: "explicit" } };
+	assert.equal(withKimiLongCache(already), already);
 });
 
 test("the summary ends with one set of file lists, merged with the previous compaction's, even when the model copied the old ones", () => {

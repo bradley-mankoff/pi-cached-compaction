@@ -9,10 +9,10 @@ import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, resolveEffectiveModel, resolveMessageModel } from "./cache-state.ts";
-import type { CacheState } from "./cache-state.ts";
-import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, piCompactionInput, summaryInstruction, summaryPayload, thinkingLevelFromPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "./cached-request.ts";
-import type { CachedPrefix, Payload, PrefixMismatch } from "./cached-request.ts";
+import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, promptCacheKeyDisabled, resolveEffectiveModel, resolveMessageModel, supportsLongCache } from "./cache-state.ts";
+import type { CacheRetention, CacheState, CarriedCache } from "./cache-state.ts";
+import { apiBuildsBody, carriedCacheTier, checkpointSummary, isPlainObject, keptStart, messageArrayKey, payloadApi, payloadModelId, piCompactionInput, summaryInstruction, summaryPayload, thinkingLevelFromPayload, trailingMessages, withCacheLifetime, withSharedPrefixCache } from "./cached-request.ts";
+import type { CachedPrefix, CacheLifetime, Payload, PayloadApi, PrefixMismatch } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
 import { countdownStatus, COUNTDOWN_STATUS_KEY, installFooterCountdown } from "./footer-countdown.ts";
 import { appendTrace, comparison, describeTrace, formatDuration, formatRemaining, formatTokens, readTraces, traceDetails, tracePathLabel } from "./trace.ts";
@@ -30,6 +30,9 @@ interface CapturedRequest {
 	// level would mismatch the cached prefix. Absent when neither names a level, and the summary
 	// falls back to the session.
 	thinkingLevel?: ThinkingLevel;
+	// What the cache lifetime rewrite decided for this request: the tier its payload carries.
+	// The countdown reads it, while the lifetime comes from the resolved model.
+	carried?: CarriedCache;
 }
 
 interface CachedPath {
@@ -37,10 +40,6 @@ interface CachedPath {
 	prefix?: CachedPrefix;
 	trailing: Array<AgentMessage>;
 	cache: CacheState;
-}
-
-interface GlobalRetentionHost {
-	[key: symbol]: boolean | undefined;
 }
 
 function isChatModel(model: unknown): model is Model<Api> {
@@ -72,8 +71,7 @@ const PREFIX_MISMATCH = "pi-cached-compaction: request prefix differs from the c
 const BRIDGE_API = "claude-bridge";
 const FORK_REQUEST_HEADER = "x-claude-bridge-fork";
 const EXPIRY_LEAD_MS = 20_000;
-const RETENTION_MARKER = "PI_CACHED_COMPACTION_RETENTION";
-const INTERACTIVE_OWNER = Symbol.for("pi-cached-compaction.interactive-long-retention");
+const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH = 64;
 
 // Only OpenAI keeps tool_choice out of the cached prefix; elsewhere changing it costs cache.
 function isOpenAiResponses(model: Model<Api>): boolean {
@@ -90,32 +88,113 @@ function effectiveModel(ctx: ExtensionContext, entries: Array<SessionEntry>) {
 	return resolveEffectiveModel(ctx.model, entries, findModel(ctx));
 }
 
-function sharedPrefixKey(model: Model<Api>, cwd: string): string | undefined {
-	if (!hasExplicitPromptCache(model) || process.env.PI_CACHE_RETENTION !== "long") {return undefined;}
+// The facts the cache lifetime rewrite and the shared prompt read from a model: everything in a
+// CacheLifetime but the session's own retention. Two catalog entries that share a model id are
+// interchangeable exactly when these agree, because the request is rewritten the same way
+// whichever of them the provider really serves.
+type LifetimeFacts = Omit<CacheLifetime, "retention">;
 
-	return `pi-${createHash("sha256").update(cwd).digest("hex").slice(0, 40)}`;
+// What one request's cache rewrite produced: the payload to send and the shared-prompt key it
+// takes, both chosen from the request itself.
+interface AppliedCache {
+	payload: Payload;
+	sharedKey: string | undefined;
+	carried: CarriedCache;
+}
+
+function lifetimeFacts(model: Model<Api>, ctx: ExtensionContext): LifetimeFacts {
+	return {
+		supportsLong: supportsLongCache(model),
+		sessionKey: sessionPromptCacheKey(model, ctx.sessionManager.getSessionId()),
+		explicitPromptCache: hasExplicitPromptCache(model),
+		chatGptSignIn: isChatGptSignIn(model, ctx),
+		kimiOnMoonshot: isKimiOnMoonshot(model),
+	};
+}
+
+function sameFacts(a: LifetimeFacts, b: LifetimeFacts): boolean {
+	return a.supportsLong === b.supportsLong && a.sessionKey === b.sessionKey &&
+		a.explicitPromptCache === b.explicitPromptCache && a.chatGptSignIn === b.chatGptSignIn &&
+		a.kimiOnMoonshot === b.kimiOnMoonshot;
+}
+
+// The model a provider request actually goes to, tied to the request itself: pi-ai writes the
+// model's id into every payload. The payload's shape alone cannot tie it down, because several
+// APIs build the same shape: OpenAI Responses, Azure Responses, Codex and Google Interactions all
+// build an input array, and Anthropic Messages (when it has no system prompt), Chat Completions
+// and Mistral all build a messages array. So only entries whose API builds the shape are
+// candidates, and the rewrite fails closed when they disagree on any fact it reads (the API is
+// one: two APIs that build the same shape write different fields). Otherwise the payload is left
+// exactly as Pi built it.
+function requestModel(payload: Payload, body: PayloadApi | undefined, ctx: ExtensionContext): Model<Api> | undefined {
+	const id = payloadModelId(payload);
+
+	if (id === undefined || body === undefined) {return undefined;}
+
+	// A session whose own model names this id is that model, and no other: under a Chain the
+	// selection is virtual and has another id, so it falls through to the catalog. Its API only
+	// has to build the payload's shape: an Anthropic Messages body with no system prompt has the
+	// Chat Completions shape, and it keeps Anthropic's markers rather than Chat Completions' fields.
+	const selected = ctx.model;
+
+	if (selected?.id === id) {return isChatModel(selected) && apiBuildsBody(selected.api, body) ? selected : undefined;}
+
+	// An entry on an API that cannot build this body (Radius's pi-messages for a messages payload,
+	// Bedrock for an input array) is not a candidate and does not make the facts disagree.
+	const candidates = [...new Set(ctx.modelRegistry.getAll().filter((model) => model.id === id && apiBuildsBody(model.api, body)))];
+	const [first] = candidates;
+
+	if (first === undefined) {return undefined;}
+
+	const facts = lifetimeFacts(first, ctx);
+
+	return candidates.every((model) => model.api === first.api && sameFacts(lifetimeFacts(model, ctx), facts)) ? first : undefined;
+}
+
+// OpenAI's own endpoint, signed in with ChatGPT, rejects prompt_cache_retention,
+// prompt_cache_options and the 12-hour shared-prompt breakpoint, so that request is left as Pi
+// built it. pi-ai decides this from the key's shape (openai-responses.js isChatGPTSignIn); the
+// model registry tells the add-on whether the model is signed in with OAuth.
+function isChatGptSignIn(model: Model<Api>, ctx: ExtensionContext): boolean {
+	return model.provider === "openai" && model.baseUrl === "https://api.openai.com/v1" && ctx.modelRegistry.isUsingOAuth(model);
+}
+
+function sharedPrefixKey(model: Model<Api>, ctx: ExtensionContext, retention: CacheRetention): string | undefined {
+	if (isChatGptSignIn(model, ctx) || !hasExplicitPromptCache(model) || retention !== "long" || !supportsLongCache(model)) {return undefined;}
+
+	return `pi-${createHash("sha256").update(ctx.cwd).digest("hex").slice(0, 40)}`;
+}
+
+// The prompt_cache_key Pi sends for this session, clamped as Pi clamps it, or undefined when the
+// model turns the key off.
+function sessionPromptCacheKey(model: Model<Api>, sessionId: string): string | undefined {
+	if (promptCacheKeyDisabled(model)) {return undefined;}
+
+	const chars = Array.from(sessionId);
+
+	return chars.length <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH ? sessionId : chars.slice(0, OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH).join("");
 }
 
 function traceUsage(usage: Usage): TraceUsage {
 	return { input: usage.input, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, output: usage.output, cost: usage.cost.total };
 }
 
-function applyRetention(preferLong: boolean, interactive: boolean): void {
-	const current = process.env.PI_CACHE_RETENTION;
+// The cache lifetime you asked for in PI_CACHE_RETENTION, or undefined when you set none.
+function userRetention(): CacheRetention | undefined {
+	const user = process.env.PI_CACHE_RETENTION;
 
-	if (current !== undefined && process.env[RETENTION_MARKER] !== current) {return;}
+	if (user === undefined) {return undefined;}
 
-	// SAFETY: globalThis is the shared host object; a symbol key isolates our boolean flag from other properties.
-	const host = globalThis as GlobalRetentionHost;
+	return user === "long" ? "long" : "short";
+}
 
-	if (preferLong && interactive) {
-		process.env.PI_CACHE_RETENTION = process.env[RETENTION_MARKER] = "long";
-		host[INTERACTIVE_OWNER] = true;
-	} else if (interactive || !host[INTERACTIVE_OWNER]) {
-		delete process.env.PI_CACHE_RETENTION;
-		delete process.env[RETENTION_MARKER];
-		host[INTERACTIVE_OWNER] = false;
-	}
+// The cache lifetime one session asks for. A value you set in PI_CACHE_RETENTION yourself wins
+// and is never written; otherwise a session with a screen gets the longer cache when the config
+// asks for it. Each session decides at its start and keeps the decision to itself, so a later
+// session in the same process cannot inherit it. This is the one place a new rule (per role,
+// from the measured idle times) or a mixed request would plug in.
+function sessionRetention(preferLong: boolean, interactive: boolean): CacheRetention {
+	return userRetention() ?? (preferLong && interactive ? "long" : "short");
 }
 
 // Pi's project settings count only in a trusted project; both readers of the compaction
@@ -126,6 +205,35 @@ function readAutoCompactionOn(ctx: ExtensionContext): boolean {
 
 export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
+
+	// This session's cache lifetime, set at its start. Nothing is written to the process environment.
+	let retention: CacheRetention = userRetention() ?? "short";
+
+	// Puts this session's lifetime on one provider request, including Kimi's own 1-hour option,
+	// with the same fields Pi would have sent for it, and names the shared-prompt key the request
+	// takes. Both the agent's requests and the add-on's summary request go through it, so they
+	// always agree. The API and the model come from the payload, never from the session's
+	// selection: under a Chain they can name another provider's model from an earlier turn. An
+	// unknown model gets the short lifetime, since a field it might reject is worse than a cache
+	// that expires sooner.
+	const applyCache = (payload: Payload, ctx: ExtensionContext): AppliedCache => {
+		const body = payloadApi(payload);
+		const model = requestModel(payload, body, ctx);
+
+		const lifetime: CacheLifetime = model
+			? { retention, ...lifetimeFacts(model, ctx) }
+			: { retention, supportsLong: false, sessionKey: undefined, explicitPromptCache: false, chatGptSignIn: false, kimiOnMoonshot: false };
+
+		// The model's own API says which fields the body takes; the shape alone cannot, because
+		// several APIs build each shape.
+		const sent = withCacheLifetime(payload, model?.api ?? body, lifetime);
+
+		return {
+			payload: sent,
+			sharedKey: model ? sharedPrefixKey(model, ctx, retention) : undefined,
+			carried: { tier: carriedCacheTier(sent) },
+		};
+	};
 
 	let pendingTranscript: Array<AgentMessage> | undefined;
 	let captured: CapturedRequest | undefined;
@@ -254,7 +362,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			const branch = ctx.sessionManager.getBranch();
 			const model = effectiveModel(ctx, branch);
 
-			return isChatModel(model) ? cacheState(model, branch) : undefined;
+			return isChatModel(model) ? cacheState(model, branch, retention, captured?.carried) : undefined;
 		};
 
 		const first = readCache();
@@ -320,17 +428,17 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		if (!isPlainObject(event.payload)) {return;}
 
-		const model = effectiveModel(ctx, ctx.sessionManager.getBranch());
+		const applied = applyCache(event.payload, ctx);
+		let payload = applied.payload;
 
-		if (!isChatModel(model)) {return;}
-
-		const sharedKey = sharedPrefixKey(model, ctx.cwd);
-		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
-
-		if (isKimiOnMoonshot(model)) {payload = withKimiLongCache(payload);}
+		if (applied.sharedKey) {payload = withSharedPrefixCache(payload, applied.sharedKey);}
 
 		if (transcript) {
-			captured = { transcript, payload, model, at: Date.now(), thinkingLevel: thinkingLevelFromPayload(payload, model.thinkingLevelMap) };
+			const model = effectiveModel(ctx, ctx.sessionManager.getBranch());
+
+			if (isChatModel(model)) {
+				captured = { transcript, payload, model, at: Date.now(), thinkingLevel: thinkingLevelFromPayload(payload, model.thinkingLevelMap), carried: applied.carried };
+			}
 		}
 
 		return payload === event.payload ? undefined : payload;
@@ -360,7 +468,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (event.message.thinkingLevel !== undefined) {captured.thinkingLevel = event.message.thinkingLevel;}
 	});
 	pi.on("session_start", (_event, ctx) => {
-		applyRetention(config.cacheRetention === "long", ctx.hasUI);
+		retention = sessionRetention(config.cacheRetention === "long", ctx.hasUI);
 		startTimer(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => stopTimer(ctx));
@@ -421,7 +529,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		if ("reason" in trailing) {return { reason: `the conversation changed since the last request: ${trailing.reason}` };}
 
-		const cache = cacheState(request.model, entries);
+		const cache = cacheState(request.model, entries, retention, request.carried);
 
 		if (!cache.cached) {return { reason: "the last request did not use the prompt cache" };}
 
@@ -490,7 +598,6 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const controller = new AbortController();
 		const disableTools = prefix !== undefined && isOpenAiResponses(request.model);
 		const cacheNeutral = new Set(disableTools ? ["tool_choice"] : []);
-		const sharedKey = prefix ? sharedPrefixKey(request.model, ctx.cwd) : undefined;
 		const requestInfo = { thinking: thinkingLevel, bridgeFork: prefix === undefined, toolChoiceNone: disableTools, sharedPrefix: false };
 		record.request = requestInfo;
 		const started = Date.now();
@@ -516,7 +623,11 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 					throw new Error(PREFIX_MISMATCH);
 				}
 
-				const built = summaryPayload(params, prefix, sharedKey, cacheNeutral);
+				// The summary request goes through streamSimple, which before_provider_request does
+				// not see, so it gets the session's lifetime here, before the prefix is compared, and
+				// its shared prompt is keyed from its own payload like the agent's requests.
+				const applied = applyCache(params, ctx);
+				const built = summaryPayload(applied.payload, prefix, applied.sharedKey, cacheNeutral);
 				requestInfo.sharedPrefix = built.sharedPrefix;
 
 				if ("reason" in built) {
@@ -636,7 +747,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			const entries = ctx.sessionManager.getBranch();
 			const model = effectiveModel(ctx, entries);
 			const chatModel = isChatModel(model) ? model : undefined;
-			const state = chatModel && cacheState(chatModel, entries);
+			const state = chatModel && cacheState(chatModel, entries, retention, captured?.carried);
 			let cache = "lifetime unknown, so no countdown";
 
 			if (model?.provider === "opencode-go" && flagless.includes(model.id)) {cache += "; run /cached-compaction cache-flag to get one";}
@@ -676,7 +787,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 					`pi-cached-compaction · ${model ? `${model.provider}/${model.id}` : "no model"}`,
 					`cache: ${cache}`,
 					`next compaction: ${next}`,
-					`before expiry: ${config.compactBeforeExpiry ? `on, from ${formatTokens(config.minContextTokens)} tokens of context` : "off"} · retention ${model?.api === BRIDGE_API ? "set by Claude Code" : (process.env.PI_CACHE_RETENTION ?? "short")}`,
+					`before expiry: ${config.compactBeforeExpiry ? `on, from ${formatTokens(config.minContextTokens)} tokens of context` : "off"} · retention ${model?.api === BRIDGE_API ? "set by Claude Code" : retention}`,
 					`log: ${tracePathLabel()}`,
 					"",
 					...log,
