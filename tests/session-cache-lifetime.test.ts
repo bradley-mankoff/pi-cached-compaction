@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
+	AgentSettledEvent,
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
+	ContextWithSystemEvent,
 	EntryRenderer,
 	ExtensionAPI,
 	ExtensionContext,
@@ -12,15 +14,22 @@ import type {
 	SessionEntry,
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
+import { COUNTDOWN_STATUS_KEY } from "../footer-countdown.ts";
 import { isPlainObject } from "../cached-request.ts";
 import type { Payload } from "../cached-request.ts";
 import cachedCompaction from "../index.ts";
 
-type Handler = ExtensionHandler<SessionStartEvent> | ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>;
+type Handler =
+	| ExtensionHandler<SessionStartEvent>
+	| ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>
+	| ExtensionHandler<AgentSettledEvent>
+	| ExtensionHandler<ContextWithSystemEvent>;
 
 interface SessionHarness {
 	start: () => Promise<void>;
-	request: (payload: Payload) => Promise<Payload>;
+	request: (payload: Payload, transcript?: ContextWithSystemEvent["messages"]) => Promise<Payload>;
+	settle: () => Promise<void>;
+	statuses: Array<string>;
 }
 
 interface SessionSetup {
@@ -49,6 +58,7 @@ function openSession(hasUI: boolean, model: Model<Api> = anthropic, oauth = fals
 	const handlers = new Map<string, Handler>();
 	const branch = setup.branch ?? [];
 	const catalog = setup.catalog ?? [model];
+	const statuses: Array<string> = [];
 
 	const ctx = {
 		cwd: "/tmp/project",
@@ -70,7 +80,9 @@ function openSession(hasUI: boolean, model: Model<Api> = anthropic, oauth = fals
 	if (hasUI) {
 		Object.defineProperty(ctx, "ui", {
 			value: {
-				setStatus: (): void => {},
+				setStatus: (key: string, text: string | undefined): void => {
+					if (key === COUNTDOWN_STATUS_KEY && text !== undefined) {statuses.push(text);}
+				},
 				notify: (): void => {},
 				theme: { fg: (_tone: string, text: string): string => text },
 			},
@@ -92,17 +104,29 @@ function openSession(hasUI: boolean, model: Model<Api> = anthropic, oauth = fals
 	cachedCompaction(pi);
 
 	return {
+		statuses,
 		start: async (): Promise<void> => {
 			const handler = handlers.get("session_start") as ExtensionHandler<SessionStartEvent>;
 
 			await handler({ type: "session_start", reason: "startup" }, ctx);
 		},
-		request: async (payload: Payload): Promise<Payload> => {
+		request: async (payload: Payload, transcript?: ContextWithSystemEvent["messages"]): Promise<Payload> => {
+			if (transcript !== undefined) {
+				const contextHandler = handlers.get("context_with_system") as ExtensionHandler<ContextWithSystemEvent>;
+
+				await contextHandler({ type: "context_with_system", messages: transcript }, ctx);
+			}
+
 			const handler = handlers.get("before_provider_request") as ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>;
 			const result = await handler({ type: "before_provider_request", payload }, ctx);
 
 			// Pi keeps the payload when a handler returns undefined.
 			return isPlainObject(result) ? result : payload;
+		},
+		settle: async (): Promise<void> => {
+			const handler = handlers.get("agent_settled") as ExtensionHandler<AgentSettledEvent>;
+
+			await handler({ type: "agent_settled", aborted: false }, ctx);
 		},
 	};
 }
@@ -477,7 +501,7 @@ const chain = { provider: "chain", id: "compact", api: "pi-virtual" } as Model<A
 
 // The session branch records the reply the Chain routed last, which can be a different provider
 // than the next request goes to.
-function assistantReply(api: string, provider: string, model: string): SessionEntry {
+function assistantReply(api: string, provider: string, model: string, timestamp = 1000, cacheRead = 0): SessionEntry {
 	return {
 		type: "message",
 		id: `${provider}/${model}`,
@@ -489,9 +513,9 @@ function assistantReply(api: string, provider: string, model: string): SessionEn
 			api,
 			provider,
 			model,
-			timestamp: 1000,
+			timestamp,
 			stopReason: "stop",
-			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			usage: { input: 1, output: 1, cacheRead, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		},
 	};
 }
@@ -645,5 +669,70 @@ test("a model whose compat opts out of the longer cache keeps the short fields o
 			await session.start();
 			assert.deepEqual(await session.request(payload), payload, `${model.api} keeps the short fields`);
 		}
+	});
+});
+
+const radiusClaude = { ...anthropic, api: "pi-messages", provider: "radius", baseUrl: "https://radius.example.test" } as Model<Api>;
+
+test("under a Chain a Claude request gets the 1-hour markers when Radius serves the same id as pi-messages", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, { catalog: [chain, anthropic, radiusClaude] });
+
+		await session.start();
+		assert.deepEqual(
+			await session.request(anthropicPayload()),
+			expectedAnthropicPayload("1h"),
+			"Radius's context-and-options body cannot be this Anthropic request, so it does not make the facts disagree",
+		);
+	});
+});
+
+function anthropicNoSystemPayload() {
+	return {
+		model: "claude-sonnet-5",
+		max_tokens: 1024,
+		messages: [{ role: "user", content: [{ type: "text", text: "hello", cache_control: cacheControl() }] }],
+	};
+}
+
+function expectedAnthropicNoSystemPayload(ttl?: "1h") {
+	return {
+		model: "claude-sonnet-5",
+		max_tokens: 1024,
+		messages: [{ role: "user", content: [{ type: "text", text: "hello", cache_control: marker(ttl) }] }],
+	};
+}
+
+test("an Anthropic request with no system prompt gets its 1-hour markers, not Chat Completions fields", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, anthropic);
+
+		await session.start();
+		assert.deepEqual(
+			await session.request(anthropicNoSystemPayload()),
+			expectedAnthropicNoSystemPayload("1h"),
+			"the messages shape does not turn Anthropic's body into a Chat Completions one",
+		);
+	});
+});
+
+test("under a Chain Kimi's countdown follows the short request it sent, not the moonshot model's 1-hour option", async () => {
+	await withEnvironment(undefined, async () => {
+		const kimiOpencode = { ...kimi, provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" } as Model<Api>;
+
+		const session = openSession(true, chain, false, {
+			branch: [assistantReply("openai-completions", "moonshotai", "kimi-k3", Date.now(), 500)],
+			catalog: [chain, kimi, kimiOpencode],
+		});
+
+		await session.start();
+		assert.deepEqual(
+			await session.request(kimiPayload(), []),
+			kimiPayload(),
+			"the moonshot and opencode entries disagree on the Kimi option, so the request keeps Pi's short payload",
+		);
+
+		await session.settle();
+		assert.match(session.statuses.at(-1) ?? "", /^⏱ 5m$/, "the countdown follows the 5-minute request, not the moonshot model's 1-hour option");
 	});
 });

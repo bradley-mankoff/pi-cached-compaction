@@ -10,8 +10,8 @@ import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEn
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, promptCacheKeyDisabled, resolveEffectiveModel, resolveMessageModel, supportsLongCache } from "./cache-state.ts";
-import type { CacheRetention, CacheState } from "./cache-state.ts";
-import { checkpointSummary, isPlainObject, keptStart, messageArrayKey, payloadApi, payloadModelId, piCompactionInput, summaryInstruction, summaryPayload, thinkingLevelFromPayload, trailingMessages, withCacheLifetime, withSharedPrefixCache } from "./cached-request.ts";
+import type { CacheRetention, CacheState, CarriedCache } from "./cache-state.ts";
+import { apiBuildsBody, carriedCacheTier, checkpointSummary, isPlainObject, keptStart, messageArrayKey, payloadApi, payloadModelId, piCompactionInput, summaryInstruction, summaryPayload, thinkingLevelFromPayload, trailingMessages, withCacheLifetime, withSharedPrefixCache } from "./cached-request.ts";
 import type { CachedPrefix, CacheLifetime, Payload, PayloadApi, PrefixMismatch } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
 import { countdownStatus, COUNTDOWN_STATUS_KEY, installFooterCountdown } from "./footer-countdown.ts";
@@ -30,6 +30,9 @@ interface CapturedRequest {
 	// level would mismatch the cached prefix. Absent when neither names a level, and the summary
 	// falls back to the session.
 	thinkingLevel?: ThinkingLevel;
+	// What the cache lifetime rewrite decided for this request: the tier its payload carries and
+	// the model it was rewritten for, when one could be identified. The countdown reads these.
+	carried?: CarriedCache;
 }
 
 interface CachedPath {
@@ -96,6 +99,7 @@ type LifetimeFacts = Omit<CacheLifetime, "retention">;
 interface AppliedCache {
 	payload: Payload;
 	sharedKey: string | undefined;
+	carried: CarriedCache;
 }
 
 function lifetimeFacts(model: Model<Api>, ctx: ExtensionContext): LifetimeFacts {
@@ -116,34 +120,35 @@ function sameFacts(a: LifetimeFacts, b: LifetimeFacts): boolean {
 
 // The model a provider request actually goes to, tied to the request itself: pi-ai writes the
 // model's id into every payload. The payload's shape alone cannot tie it down, because several
-// APIs build the same shape: OpenAI Responses, Azure Responses and Codex all build an input
-// array, and Anthropic Messages (when it has no system prompt), Chat Completions and Mistral all
-// build a messages array. So the rewrite fails closed: it proceeds only when every model that id
-// could name is built for the API the shape names, and they agree on every fact it reads.
-// Otherwise the payload is left exactly as Pi built it.
-function requestModel(payload: Payload, api: PayloadApi | undefined, ctx: ExtensionContext): Model<Api> | undefined {
+// APIs build the same shape: OpenAI Responses, Azure Responses, Codex and Google Interactions all
+// build an input array, and Anthropic Messages (when it has no system prompt), Chat Completions
+// and Mistral all build a messages array. So only entries whose API builds the shape are
+// candidates, and the rewrite fails closed when they disagree on any fact it reads (the API is
+// one: two APIs that build the same shape write different fields). Otherwise the payload is left
+// exactly as Pi built it.
+function requestModel(payload: Payload, body: PayloadApi | undefined, ctx: ExtensionContext): Model<Api> | undefined {
 	const id = payloadModelId(payload);
 
-	if (id === undefined || api === undefined) {return undefined;}
+	if (id === undefined || body === undefined) {return undefined;}
 
 	// A session whose own model names this id is that model, and no other: under a Chain the
-	// selection is virtual and has another id, so it falls through to the catalog. Its API must
-	// equal the one the shape names: an Anthropic Messages body with no system prompt has the
-	// Chat Completions shape, and Chat Completions fields make Anthropic reject the request.
+	// selection is virtual and has another id, so it falls through to the catalog. Its API only
+	// has to build the payload's shape: an Anthropic Messages body with no system prompt has the
+	// Chat Completions shape, and it keeps Anthropic's markers rather than Chat Completions' fields.
 	const selected = ctx.model;
 
-	if (selected?.id === id) {return isChatModel(selected) && selected.api === api ? selected : undefined;}
+	if (selected?.id === id) {return isChatModel(selected) && apiBuildsBody(selected.api, body) ? selected : undefined;}
 
-	// Every catalog entry with that id could be the request's model, whatever API it is on, so
-	// they must all be on the shape's API before the shape can be trusted.
-	const candidates = [...new Set(ctx.modelRegistry.getAll().filter((model) => model.id === id))];
+	// An entry on an API that cannot build this body (Radius's pi-messages for a messages payload,
+	// Bedrock for an input array) is not a candidate and does not make the facts disagree.
+	const candidates = [...new Set(ctx.modelRegistry.getAll().filter((model) => model.id === id && apiBuildsBody(model.api, body)))];
 	const [first] = candidates;
 
-	if (first === undefined || !candidates.every((model) => model.api === api)) {return undefined;}
+	if (first === undefined) {return undefined;}
 
 	const facts = lifetimeFacts(first, ctx);
 
-	return candidates.every((model) => sameFacts(lifetimeFacts(model, ctx), facts)) ? first : undefined;
+	return candidates.every((model) => model.api === first.api && sameFacts(lifetimeFacts(model, ctx), facts)) ? first : undefined;
 }
 
 // OpenAI's own endpoint, signed in with ChatGPT, rejects prompt_cache_retention,
@@ -212,16 +217,21 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	// unknown model gets the short lifetime, since a field it might reject is worse than a cache
 	// that expires sooner.
 	const applyCache = (payload: Payload, ctx: ExtensionContext): AppliedCache => {
-		const api = payloadApi(payload);
-		const model = requestModel(payload, api, ctx);
+		const body = payloadApi(payload);
+		const model = requestModel(payload, body, ctx);
 
 		const lifetime: CacheLifetime = model
 			? { retention, ...lifetimeFacts(model, ctx) }
 			: { retention, supportsLong: false, sessionKey: undefined, explicitPromptCache: false, chatGptSignIn: false, kimiOnMoonshot: false };
 
+		// The model's own API says which fields the body takes; the shape alone cannot, because
+		// several APIs build each shape.
+		const sent = withCacheLifetime(payload, model?.api ?? body, lifetime);
+
 		return {
-			payload: withCacheLifetime(payload, api, lifetime),
+			payload: sent,
 			sharedKey: model ? sharedPrefixKey(model, ctx, retention) : undefined,
+			carried: { tier: carriedCacheTier(sent), model },
 		};
 	};
 
@@ -352,7 +362,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			const branch = ctx.sessionManager.getBranch();
 			const model = effectiveModel(ctx, branch);
 
-			return isChatModel(model) ? cacheState(model, branch, retention) : undefined;
+			return isChatModel(model) ? cacheState(model, branch, retention, captured?.carried) : undefined;
 		};
 
 		const first = readCache();
@@ -427,7 +437,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			const model = effectiveModel(ctx, ctx.sessionManager.getBranch());
 
 			if (isChatModel(model)) {
-				captured = { transcript, payload, model, at: Date.now(), thinkingLevel: thinkingLevelFromPayload(payload, model.thinkingLevelMap) };
+				captured = { transcript, payload, model, at: Date.now(), thinkingLevel: thinkingLevelFromPayload(payload, model.thinkingLevelMap), carried: applied.carried };
 			}
 		}
 
@@ -519,7 +529,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 		if ("reason" in trailing) {return { reason: `the conversation changed since the last request: ${trailing.reason}` };}
 
-		const cache = cacheState(request.model, entries, retention);
+		const cache = cacheState(request.model, entries, retention, request.carried);
 
 		if (!cache.cached) {return { reason: "the last request did not use the prompt cache" };}
 
@@ -737,7 +747,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			const entries = ctx.sessionManager.getBranch();
 			const model = effectiveModel(ctx, entries);
 			const chatModel = isChatModel(model) ? model : undefined;
-			const state = chatModel && cacheState(chatModel, entries, retention);
+			const state = chatModel && cacheState(chatModel, entries, retention, captured?.carried);
 			let cache = "lifetime unknown, so no countdown";
 
 			if (model?.provider === "opencode-go" && flagless.includes(model.id)) {cache += "; run /cached-compaction cache-flag to get one";}

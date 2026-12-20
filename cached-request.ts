@@ -1,6 +1,6 @@
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
-import type { Message, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import type { Api, Message, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { buildSessionProjection, convertToLlm, estimateTokens, serializeConversation, sessionEntryToContextMessages } from "@earendil-works/pi-coding-agent";
 import type { FileOperations, SessionBeforeCompactEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 
@@ -250,6 +250,33 @@ export function withKimiLongCache(payload: Payload) {
 	return { ...payload, prompt_cache_options: { mode: "implicit", ttl: "1h" } };
 }
 
+// Whether any marker object under `key`, nested anywhere in the payload, carries `ttl`.
+function hasMarkerTtl(value: PayloadValue, key: string, ttl: string): boolean {
+	if (Array.isArray(value)) {return value.some((item) => hasMarkerTtl(item, key, ttl));}
+
+	if (!isPlainObject(value)) {return false;}
+
+	const marker = value[key];
+
+	if (isPlainObject(marker) && marker.ttl === ttl) {return true;}
+
+	return Object.values(value).some((field) => hasMarkerTtl(field, key, ttl));
+}
+
+// The cache tier a built request carries, read back from the fields Pi and the add-on write: a
+// 1-hour ttl on a cache marker, OpenAI's retention or options field, or pi-messages' long option.
+// The countdown follows this rather than the session's choice, so a request that kept Pi's short
+// payload (an id shared by models that disagree, say) counts down the short cache it asked for.
+export function carriedCacheTier(payload: Payload): "short" | "long" {
+	const options = payload.prompt_cache_options;
+
+	if (payload.prompt_cache_retention === "24h" || (isPlainObject(options) && isString(options.ttl))) {return "long";}
+
+	if (isPlainObject(payload.options) && payload.options.cacheRetention === "long") {return "long";}
+
+	return hasMarkerTtl(payload, "cache_control", "1h") || hasMarkerTtl(payload, "cachePoint", "1h") ? "long" : "short";
+}
+
 // Rewrites the ttl of every marker object under `key`, nested anywhere in the payload, and returns
 // the payload unchanged, by reference, when no marker needs the new ttl.
 function withMarkerTtl(payload: Payload, key: string, ttl: "1h"): Payload {
@@ -312,6 +339,22 @@ export interface CacheLifetime {
 
 export type PayloadApi = "anthropic-messages" | "openai-responses" | "openai-completions" | "bedrock-converse-stream" | "pi-messages";
 
+// The APIs that build each payload kind payloadApi reads. A kind is not unique to one API, so an
+// entry on an API outside this list cannot be the request's model and must not make its facts
+// disagree: Radius's pi-messages body is not an Anthropic request, and Bedrock's modelId body is
+// not an input array.
+const BUILDING_APIS: Record<PayloadApi, ReadonlyArray<string>> = {
+	"anthropic-messages": ["anthropic-messages"],
+	"openai-responses": ["openai-responses", "azure-openai-responses", "openai-codex-responses", "google-interactions"],
+	"openai-completions": ["openai-completions", "mistral-conversations", "anthropic-messages"],
+	"bedrock-converse-stream": ["bedrock-converse-stream"],
+	"pi-messages": ["pi-messages"],
+};
+
+export function apiBuildsBody(api: string, body: PayloadApi): boolean {
+	return BUILDING_APIS[body].includes(api);
+}
+
 // The API a provider request is built for, read from the payload's shape rather than from the
 // session's selected model: under a Chain the selection is virtual and the latest reply can name a
 // different provider than the next request goes to. The shape narrows the API but does not name
@@ -345,14 +388,14 @@ export function payloadModelId(payload: Payload): string | undefined {
 // Responses' prompt_cache_options or prompt_cache_retention, Chat Completions'
 // prompt_cache_retention and prompt_cache_key, and pi-messages' options.cacheRetention. The add-on
 // no longer writes PI_CACHE_RETENTION, so Pi builds every request short; this puts the session's
-// own choice back on it. `api` comes from the payload itself (payloadApi), and the caller passes a
-// model only when every model the payload could be for is built for `api` and they agree on the
-// facts below, so a field never reaches a provider that rejects it. A short session, an
-// unknown payload, or a model that opted out is left exactly as Pi built it: Pi's own compat rule
-// already kept its fields short, and a PI_CACHE_RETENTION you set yourself stays untouched.
-// ChatGPT sign-in on OpenAI's endpoint keeps Pi's request too, because that API rejects the
-// Responses cache fields.
-export function withCacheLifetime(payload: Payload, api: PayloadApi | undefined, lifetime: CacheLifetime): Payload {
+// own choice back on it. `api` is the API the request is built for: the model's own API when the
+// caller identified it, and the shape payloadApi read otherwise. The caller passes a model only
+// when every model the payload could be for builds that shape and they agree on the facts below,
+// so a field never reaches a provider that rejects it. A short session, an unknown payload, or a
+// model that opted out is left exactly as Pi built it: Pi's own compat rule already kept its
+// fields short, and a PI_CACHE_RETENTION you set yourself stays untouched. ChatGPT sign-in on
+// OpenAI's endpoint keeps Pi's request too, because that API rejects the Responses cache fields.
+export function withCacheLifetime(payload: Payload, api: Api | undefined, lifetime: CacheLifetime): Payload {
 	if (api === undefined || lifetime.retention !== "long" || !lifetime.supportsLong) {return payload;}
 
 	// Pi writes its cache_control markers from the process environment when it builds a request.
