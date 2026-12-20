@@ -310,17 +310,45 @@ export interface CacheLifetime {
 	kimiOnMoonshot: boolean;
 }
 
+export type PayloadApi = "anthropic-messages" | "openai-responses" | "openai-completions" | "bedrock-converse-stream" | "pi-messages";
+
+// The API a provider request is built for, read from the payload's shape rather than from the
+// session's selected model: under a Chain the selection is virtual and the latest reply can name a
+// different provider than the next request goes to. Each signal is a field pi-ai always writes for
+// that API: the Responses input array, pi-messages' context and options objects, Bedrock's modelId,
+// Anthropic's top-level system array (it moves the system prompt out of messages), and the Chat
+// Completions messages array.
+export function payloadApi(payload: Payload): PayloadApi | undefined {
+	if (Array.isArray(payload.input)) {return "openai-responses";}
+
+	if (isPlainObject(payload.context) && isPlainObject(payload.options)) {return "pi-messages";}
+
+	if (isString(payload.modelId)) {return "bedrock-converse-stream";}
+
+	if (Array.isArray(payload.messages)) {return Array.isArray(payload.system) ? "anthropic-messages" : "openai-completions";}
+
+	return undefined;
+}
+
+// The model id pi-ai writes into a payload: `model` for every API but Bedrock, which uses `modelId`.
+export function payloadModelId(payload: Payload): string | undefined {
+	const id = payload.model ?? payload.modelId;
+
+	return isString(id) ? id : undefined;
+}
+
 // The fields Pi's resolveCacheRetention sets for a long session, per API: the cache_control ttl on
 // Anthropic-style markers (anthropic-messages and Chat Completions), Bedrock's cachePoint ttl,
 // Responses' prompt_cache_options or prompt_cache_retention, Chat Completions'
 // prompt_cache_retention and prompt_cache_key, and pi-messages' options.cacheRetention. The add-on
 // no longer writes PI_CACHE_RETENTION, so Pi builds every request short; this puts the session's
-// own choice back on it. A short session, or a model that opted out, is left exactly as Pi built
-// it: Pi's own compat rule already kept its fields short, and a PI_CACHE_RETENTION you set
-// yourself stays untouched. ChatGPT sign-in on OpenAI's endpoint keeps Pi's request too, because
-// that API rejects the Responses cache fields.
-export function withCacheLifetime(payload: Payload, api: string, lifetime: CacheLifetime): Payload {
-	if (lifetime.retention !== "long" || !lifetime.supportsLong) {return payload;}
+// own choice back on it. `api` comes from the payload itself (payloadApi), so the fields always
+// match the provider the request actually goes to. A short session, an unknown payload, or a
+// model that opted out is left exactly as Pi built it: Pi's own compat rule already kept its
+// fields short, and a PI_CACHE_RETENTION you set yourself stays untouched. ChatGPT sign-in on
+// OpenAI's endpoint keeps Pi's request too, because that API rejects the Responses cache fields.
+export function withCacheLifetime(payload: Payload, api: PayloadApi | undefined, lifetime: CacheLifetime): Payload {
+	if (api === undefined || lifetime.retention !== "long" || !lifetime.supportsLong) {return payload;}
 
 	// Pi writes its cache_control markers from the process environment when it builds a request.
 	let next = withMarkerTtl(payload, "cache_control", "1h");

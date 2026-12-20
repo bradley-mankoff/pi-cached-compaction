@@ -202,6 +202,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 			} as ExtensionContext["sessionManager"],
 			modelRegistry: {
 				find: (_provider: string, _modelId: string): Model<Api> | undefined => options.model,
+				getAll: (): Array<Model<Api>> => [options.model],
 				isUsingOAuth: (_model: Model<Api>): boolean => false,
 				streamSimple: (streamModel: Model<Api>, _context: Context, streamOptions?: ModelsSimpleStreamOptions) => {
 					seenReasoning = streamOptions?.reasoning;
@@ -509,6 +510,7 @@ async function compactAfterBridgeTurn(
 // request's own onPayload must put the same lifetime on the payload it builds: otherwise it
 // sends Pi's 5-minute markers under a 1-hour prefix.
 test("the add-on's summary request carries the session's cache lifetime", async () => {
+	const systemTurn = { type: "text", text: "system", cache_control: { type: "ephemeral" } };
 	const userTurn = { role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] };
 	const summaryTurn = { role: "user", content: [{ type: "text", text: "summarize the above", cache_control: { type: "ephemeral" } }] };
 	const model = testModel("anthropic-messages", "test", "m", 32_000);
@@ -522,13 +524,13 @@ test("the add-on's summary request carries the session's cache lifetime", async 
 			sessionId: "summary-lifetime-session",
 			hasUI: true,
 			onSummaryRequest: (streamOptions, streamModel) => {
-				sent = streamOptions?.onPayload?.({ model: "m", messages: [userTurn, summaryTurn] }, streamModel);
+				sent = streamOptions?.onPayload?.({ model: "m", system: [systemTurn], messages: [userTurn, summaryTurn] }, streamModel);
 			},
 		},
 		async (harness) => {
 			await harness.sessionStartHandler({ type: "session_start", reason: "startup" }, harness.ctx);
 			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
-			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", system: [systemTurn], messages: [userTurn] } }, harness.ctx);
 
 			return harness.compact();
 		},

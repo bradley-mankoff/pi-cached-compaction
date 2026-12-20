@@ -23,6 +23,11 @@ interface SessionHarness {
 	request: (payload: Payload) => Promise<Payload>;
 }
 
+interface SessionSetup {
+	branch?: Array<SessionEntry>;
+	catalog?: Array<Model<Api>>;
+}
+
 const anthropic = {
 	api: "anthropic-messages",
 	baseUrl: "https://api.anthropic.com",
@@ -40,8 +45,10 @@ const anthropic = {
 // One pi session, as the extension sees it: the events it subscribes to, a context with the
 // fields its handlers touch, and the two calls a scenario drives. Each call builds a fresh
 // extension instance, as a new pi session does, while the process (and its environment) is shared.
-function openSession(hasUI: boolean, model: Model<Api> = anthropic, oauth = false): SessionHarness {
+function openSession(hasUI: boolean, model: Model<Api> = anthropic, oauth = false, setup: SessionSetup = {}): SessionHarness {
 	const handlers = new Map<string, Handler>();
+	const branch = setup.branch ?? [];
+	const catalog = setup.catalog ?? [model];
 
 	const ctx = {
 		cwd: "/tmp/project",
@@ -49,12 +56,13 @@ function openSession(hasUI: boolean, model: Model<Api> = anthropic, oauth = fals
 		isProjectTrusted: (): boolean => false,
 		model,
 		sessionManager: {
-			getBranch: (): Array<SessionEntry> => [],
+			getBranch: (): Array<SessionEntry> => branch,
 			getSessionId: (): string => "session",
 			getSessionFile: (): string | undefined => undefined,
 		} as ExtensionContext["sessionManager"],
 		modelRegistry: {
-			find: (_provider: string, _modelId: string): Model<Api> | undefined => model,
+			find: (provider: string, modelId: string): Model<Api> | undefined => catalog.find((entry) => entry.provider === provider && entry.id === modelId),
+			getAll: (): Array<Model<Api>> => catalog,
 			isUsingOAuth: (_model: Model<Api>): boolean => oauth,
 		},
 	} as ExtensionContext;
@@ -209,9 +217,14 @@ test("/new in an interactive session keeps the long lifetime", async () => {
 		const session = openSession(true);
 
 		await session.start();
-		// /new starts the next session on the same process and extension instance.
-		await session.start();
 		assert.deepEqual(await session.request(anthropicPayload()), expectedAnthropicPayload("1h"));
+
+		// /new reloads and rebinds extensions for the new session (pi's extensions.md), so the next
+		// session starts on a fresh extension instance in the same process.
+		const next = openSession(true);
+
+		await next.start();
+		assert.deepEqual(await next.request(anthropicPayload()), expectedAnthropicPayload("1h"));
 	});
 });
 
@@ -457,6 +470,154 @@ test("a pi-messages (Radius) request carries the session's long cache option, an
 			{ ...radiusPayload(), options: { ...radiusPayload().options, cacheRetention: "short" } },
 			"a cacheRetention already on the request is never overwritten",
 		);
+	});
+});
+
+const chain = { provider: "chain", id: "compact", api: "pi-virtual" } as Model<Api>;
+
+// The session branch records the reply the Chain routed last, which can be a different provider
+// than the next request goes to.
+function assistantReply(api: string, provider: string, model: string): SessionEntry {
+	return {
+		type: "message",
+		id: `${provider}/${model}`,
+		parentId: null,
+		timestamp: "",
+		message: {
+			role: "assistant",
+			content: [],
+			api,
+			provider,
+			model,
+			timestamp: 1000,
+			stopReason: "stop",
+			usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		},
+	};
+}
+
+function longCompletionsPayload(): Payload {
+	return {
+		model: "claude-sonnet-5",
+		prompt_cache_retention: "24h",
+		prompt_cache_key: "session",
+		messages: [{ role: "user", content: [{ type: "text", text: "hello", cache_control: marker("1h") }] }],
+	};
+}
+
+test("under a Chain an Anthropic request after a Chat Completions reply gets no Chat Completions fields", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, {
+			branch: [assistantReply("openai-completions", "openrouter", "claude-sonnet-5")],
+			catalog: [chain, anthropic, completions],
+		});
+
+		await session.start();
+		assert.deepEqual(await session.request(anthropicPayload()), expectedAnthropicPayload("1h"), "the payload's own shape picks Anthropic's rewrite");
+	});
+});
+
+test("under a Chain a Chat Completions request after an Anthropic reply gets its 24-hour retention and session key", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, {
+			branch: [assistantReply("anthropic-messages", "anthropic", "claude-sonnet-5")],
+			catalog: [chain, anthropic, completions],
+		});
+
+		await session.start();
+		assert.deepEqual(await session.request(completionsPayload()), longCompletionsPayload(), "the payload's own shape picks the Chat Completions rewrite");
+	});
+});
+
+test("under a Chain a Responses request after an Anthropic reply gets its 24-hour retention", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, {
+			branch: [assistantReply("anthropic-messages", "anthropic", "claude-sonnet-5")],
+			catalog: [chain, anthropic, gptRetention],
+		});
+
+		await session.start();
+		assert.deepEqual(await session.request(gptRetentionPayload()), { ...gptRetentionPayload(), prompt_cache_retention: "24h" }, "the payload's own shape picks the Responses rewrite");
+	});
+});
+
+test("a Chain trusts duplicate catalog entries that agree on every cache fact", async () => {
+	await withEnvironment(undefined, async () => {
+		// The same Claude model exists on several providers in pi-ai's catalog, so the id and API
+		// alone leave more than one entry. Here they agree on every fact the rewrite reads.
+		const duplicate = { ...anthropic, provider: "opencode", baseUrl: "https://opencode.ai/zen/v1" } as Model<Api>;
+		const session = openSession(true, chain, false, { catalog: [chain, anthropic, duplicate] });
+
+		await session.start();
+		assert.deepEqual(await session.request(anthropicPayload()), expectedAnthropicPayload("1h"), "either duplicate names the same cache fields");
+	});
+});
+
+test("a Chain sends the short lifetime when duplicate catalog entries disagree on a cache fact", async () => {
+	await withEnvironment(undefined, async () => {
+		const optedOut = { ...anthropic, provider: "opencode", baseUrl: "https://opencode.ai/zen/v1", compat: { supportsLongCacheRetention: false } } as Model<Api>;
+		const session = openSession(true, chain, false, { catalog: [chain, anthropic, optedOut] });
+
+		await session.start();
+		assert.deepEqual(await session.request(anthropicPayload()), anthropicPayload(), "one duplicate may reject a field the other accepts, so none is sent");
+	});
+});
+
+function gptRetentionSharedPayload(): Payload {
+	return { model: "gpt-5.5", prompt_cache_key: "session-1", input: [{ role: "developer", content: "You are Pi." }, gptTurn] };
+}
+
+test("under a Chain a request to a model that takes the shared prompt gets it after another model's reply", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, {
+			branch: [assistantReply("openai-responses", "openai", "gpt-5.5")],
+			catalog: [chain, gpt, gptRetention],
+		});
+
+		await session.start();
+
+		const sent = await session.request(gptPayload());
+
+		assert.match(String(sent.prompt_cache_key), /^pi-[0-9a-f]{40}$/, "the request's own model takes the project-wide key");
+
+		const [first] = Array.isArray(sent.input) ? sent.input : [];
+
+		assert.deepEqual(first, { role: "developer", content: [{ type: "input_text", text: "You are Pi.", prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } }] });
+	});
+});
+
+test("under a Chain a request to a model without the shared prompt keeps its own key after another model's reply", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, {
+			branch: [assistantReply("openai-responses", "openai", "gpt-5.6")],
+			catalog: [chain, gpt, gptRetention],
+		});
+
+		await session.start();
+
+		assert.deepEqual(
+			await session.request(gptRetentionSharedPayload()),
+			{ ...gptRetentionSharedPayload(), prompt_cache_retention: "24h" },
+			"the previous reply's shared prompt is not put on this request",
+		);
+	});
+});
+
+test("a Chain's first Anthropic request gets the long lifetime from the payload, with no reply to borrow a model from", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, { catalog: [chain, anthropic, completions] });
+
+		await session.start();
+		assert.deepEqual(await session.request(anthropicPayload()), expectedAnthropicPayload("1h"));
+	});
+});
+
+test("a Chain's first Chat Completions request gets the long lifetime from the payload, with no reply to borrow a model from", async () => {
+	await withEnvironment(undefined, async () => {
+		const session = openSession(true, chain, false, { catalog: [chain, anthropic, completions] });
+
+		await session.start();
+		assert.deepEqual(await session.request(completionsPayload()), longCompletionsPayload());
 	});
 });
 
