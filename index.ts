@@ -30,8 +30,8 @@ interface CapturedRequest {
 	// level would mismatch the cached prefix. Absent when neither names a level, and the summary
 	// falls back to the session.
 	thinkingLevel?: ThinkingLevel;
-	// What the cache lifetime rewrite decided for this request: the tier its payload carries and
-	// the model it was rewritten for, when one could be identified. The countdown reads these.
+	// What the cache lifetime rewrite decided for this request: the tier its payload carries.
+	// The countdown reads it, while the lifetime comes from the resolved model.
 	carried?: CarriedCache;
 }
 
@@ -231,7 +231,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		return {
 			payload: sent,
 			sharedKey: model ? sharedPrefixKey(model, ctx, retention) : undefined,
-			carried: { tier: carriedCacheTier(sent), model },
+			carried: { tier: carriedCacheTier(sent) },
 		};
 	};
 

@@ -186,11 +186,9 @@ export interface CacheState {
 	replied: boolean;
 }
 
-// What the last request actually carried, read back from the payload it sent: its cache tier,
-// and the model the lifetime rewrite identified for it (none when the rewrite kept Pi's payload).
+// What the last request actually carried, read back from the payload it sent: its cache tier.
 export interface CarriedCache {
 	tier: CacheRetention;
-	model?: Model<Api>;
 }
 
 export function cacheState(model: Model<Api>, entries: Array<SessionEntry>, retention: CacheRetention, carried?: CarriedCache): CacheState {
@@ -217,21 +215,21 @@ export function cacheState(model: Model<Api>, entries: Array<SessionEntry>, rete
 		}
 	}
 
-	// What the provider reported wins, then what the last request carried, then the session's
-	// choice: the countdown must follow the request, not the model the branch happens to name.
+	// The tier follows the request: what the provider reported wins, then what the last request
+	// carried, then the session's choice. The lifetime stays the resolved model's, because the
+	// request's rewrite may have named a catalog entry that is not the one that answered.
 	const tier = reported ?? carried?.tier ?? retention;
-	const lifetimeModel = carried?.model ?? model;
-	const declared = lifetimeModel.promptCache?.[tier];
-	const builtin = builtinLifetimeSeconds(lifetimeModel, tier);
+	const declared = model.promptCache?.[tier];
+	const builtin = builtinLifetimeSeconds(model, tier);
 	let lifetime: CacheState["lifetime"];
 
 	if (declared !== undefined) {lifetime = { ms: declared * 1000, source: "declared by the model" };}
 	else if (builtin !== undefined) {lifetime = { ms: builtin * 1000, source: BUILTIN_SOURCE };}
 	else if (reported) {lifetime = { ms: REPORTED_TIER_SECONDS[reported] * 1000, source: "reported by the provider" };}
-	else if (hasExplicitPromptCache(lifetimeModel)) {lifetime = { ms: OPENAI_MIN_LIFETIME_SECONDS * 1000, source: "OpenAI's minimum" };}
-	else if (isKimiOnMoonshot(lifetimeModel)) {
+	else if (hasExplicitPromptCache(model)) {lifetime = { ms: OPENAI_MIN_LIFETIME_SECONDS * 1000, source: "OpenAI's minimum" };}
+	else if (isKimiOnMoonshot(model)) {
 		// With no request yet, preview what the session would ask for: the longer cache only where the model takes it.
-		const long = tier === "long" && (reported !== undefined || carried !== undefined || supportsLongCache(lifetimeModel));
+		const long = tier === "long" && (reported !== undefined || carried !== undefined || supportsLongCache(model));
 		lifetime = { ms: KIMI_TTL_SECONDS[long ? "long" : "short"] * 1000, source: long ? "Kimi's 1-hour option" : "Kimi's default" };
 	}
 

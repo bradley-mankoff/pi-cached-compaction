@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import type {
 	AgentSettledEvent,
 	BeforeProviderRequestEvent,
@@ -734,5 +735,61 @@ test("under a Chain Kimi's countdown follows the short request it sent, not the 
 
 		await session.settle();
 		assert.match(session.statuses.at(-1) ?? "", /^⏱ 5m$/, "the countdown follows the 5-minute request, not the moonshot model's 1-hour option");
+	});
+});
+
+// Two catalog entries serve one id on the same API, and only opencode-go has a measured time for
+// Muse Spark. The branch reply names opencode-go as the provider that answered, so the countdown
+// must show its measured time whichever entry the catalog happens to list first.
+const sparkMeta = {
+	api: "openai-responses",
+	contextWindow: 200_000,
+	cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
+	id: "muse-spark-1.3-contributor",
+	input: ["text"],
+	maxTokens: 32_000,
+	name: "Muse Spark",
+	provider: "meta",
+	reasoning: true,
+} as Model<Api>;
+
+const sparkOpencode = { ...sparkMeta, provider: "opencode-go", baseUrl: "https://opencode.ai/inference/go/openai/v1" } as Model<Api>;
+
+function sparkPayload(): Payload {
+	return { model: "muse-spark-1.3-contributor", input: [{ role: "user", content: "hi" }] };
+}
+
+async function sparkCountdown(catalog: Array<Model<Api>>): Promise<string> {
+	const session = openSession(true, chain, false, {
+		branch: [assistantReply("openai-responses", "opencode-go", "muse-spark-1.3-contributor", Date.now(), 500)],
+		catalog,
+	});
+
+	await session.start();
+	// The session's first countdown already runs from the branch reply; only a countdown set
+	// after this request shows which model the request's countdown reads.
+	const before = session.statuses.length;
+
+	await session.request(sparkPayload(), []);
+	await session.settle();
+
+	return session.statuses.slice(before).at(-1) ?? "";
+}
+
+test("under a Chain the countdown shows Muse Spark's measured time whichever same-API catalog entry comes first", async () => {
+	await withEnvironment(undefined, async () => {
+		assert.match(await sparkCountdown([chain, sparkMeta, sparkOpencode]), /^⏱ 28m$/, "opencode-go's measured time shows when meta is listed first");
+		assert.match(await sparkCountdown([chain, sparkOpencode, sparkMeta]), /^⏱ 28m$/, "and when opencode-go is listed first");
+	});
+});
+
+test("under a Chain Muse Spark counts down its measured 28 minutes with the real catalog entries", async () => {
+	await withEnvironment(undefined, async () => {
+		const all = getBuiltinProviders().flatMap((provider) => getBuiltinModels(provider)) as Array<Model<Api>>;
+		const spark = all.filter((model) => model.id === "muse-spark-1.3-contributor");
+
+		assert.deepEqual([...new Set(spark.map((model) => model.provider))].sort(), ["meta", "opencode-go"], "the real catalog serves Muse Spark on meta and opencode-go");
+		assert.match(await sparkCountdown([chain, ...spark]), /^⏱ 28m$/);
+		assert.match(await sparkCountdown([chain, ...[...spark].reverse()]), /^⏱ 28m$/);
 	});
 });
