@@ -4,6 +4,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { builtinLifetime, cacheState, isVirtualModel, resolveEffectiveModel, resolveMessageModel } from "../cache-state.ts";
+import type { CacheRetention } from "../cache-state.ts";
 
 const claude = { provider: "anthropic", id: "claude", api: "anthropic-messages" } as Model<Api>;
 const chain = { provider: "chain", id: "compact", api: "pi-virtual" } as Model<Api>;
@@ -43,9 +44,9 @@ test("a physical selection is used as-is, without reading the branch", () => {
 
 const compaction = { type: "compaction", id: "c", parentId: null, timestamp: "" } as SessionEntry;
 
-const lifetime = (model: Model<Api>, entries: Array<SessionEntry>) => cacheState(model, entries).lifetime;
+const lifetime = (model: Model<Api>, entries: Array<SessionEntry>, retention: CacheRetention = "short") => cacheState(model, entries, retention).lifetime;
 
-const kimiLifetime = (model: Model<Api>) => cacheState(model, [reply("a", 1, { cacheRead: 500 })]).lifetime;
+const kimiLifetime = (model: Model<Api>, retention: CacheRetention = "short") => cacheState(model, [reply("a", 1, { cacheRead: 500 })], retention).lifetime;
 
 test("under a virtual selection the latest successful assistant message decides the model", () => {
 	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions", promptCache: { short: 300, long: 300 } } as Model<Api>;
@@ -68,7 +69,7 @@ test("under a virtual selection the latest successful assistant message decides 
 
 	assert.equal(resolved, deepseek);
 	assert.deepEqual(seen, [["opencode-go", "deepseek-v4.1-flash"]]);
-	const state = resolved && cacheState(resolved, branch);
+	const state = resolved && cacheState(resolved, branch, "short");
 
 	assert.deepEqual(state?.lifetime, { ms: 300_000, source: "declared by the model" });
 	assert.equal(state?.expiresAt, 302_000);
@@ -102,8 +103,8 @@ test("with no assistant message yet the virtual selection stands, with no clock 
 	const find = findModel([claude]);
 
 	assert.equal(resolveEffectiveModel(chain, [], find), chain);
-	assert.deepEqual(cacheState(chain, []), { lifetime: undefined, cached: false, expiresAt: undefined, replied: false });
-	assert.deepEqual(cacheState(resolveEffectiveModel(chain, [], find) ?? chain, []), { lifetime: undefined, cached: false, expiresAt: undefined, replied: false });
+	assert.deepEqual(cacheState(chain, [], "short"), { lifetime: undefined, cached: false, expiresAt: undefined, replied: false });
+	assert.deepEqual(cacheState(resolveEffectiveModel(chain, [], find) ?? chain, [], "short"), { lifetime: undefined, cached: false, expiresAt: undefined, replied: false });
 });
 
 test("the starting assistant message names the request's physical model", () => {
@@ -139,11 +140,11 @@ test("the cache expires a lifetime after the latest cached request or cache-warm
 	const warm = { type: "usage", id: "w", parentId: null, timestamp: new Date(200_000).toISOString(), kind: "cache_warm" } as SessionEntry;
 	const cached = reply("a", 1000, { cacheRead: 500 });
 
-	assert.deepEqual(cacheState(declared, [cached]), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: true, expiresAt: 301_000, replied: true });
-	assert.equal(cacheState(declared, [cached, warm]).expiresAt, 500_000);
-	assert.deepEqual(cacheState(declared, [reply("a", 1000, {})]), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: false, expiresAt: undefined, replied: true });
-	assert.equal(cacheState(declared, [cached, reply("b", 9000, {}, "error")]).expiresAt, 301_000);
-	assert.deepEqual(cacheState(declared, [cached, compaction]), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: false, expiresAt: undefined, replied: false });
+	assert.deepEqual(cacheState(declared, [cached], "short"), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: true, expiresAt: 301_000, replied: true });
+	assert.equal(cacheState(declared, [cached, warm], "short").expiresAt, 500_000);
+	assert.deepEqual(cacheState(declared, [reply("a", 1000, {})], "short"), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: false, expiresAt: undefined, replied: true });
+	assert.equal(cacheState(declared, [cached, reply("b", 9000, {}, "error")], "short").expiresAt, 301_000);
+	assert.deepEqual(cacheState(declared, [cached, compaction], "short"), { lifetime: { ms: 300_000, source: "declared by the model" }, cached: false, expiresAt: undefined, replied: false });
 });
 
 test("the lifetime is the tier the latest write reported, the model's figure for that tier, or OpenAI's minimum", () => {
@@ -152,7 +153,7 @@ test("the lifetime is the tier the latest write reported, the model's figure for
 	assert.deepEqual(lifetime(claude, [long]), { ms: 3_600_000, source: "reported by the provider" });
 	assert.deepEqual(lifetime(claude, [long, reply("b", 2, { cacheWrite: 40, cacheWrite1h: 0 })]), { ms: 300_000, source: "reported by the provider" });
 	assert.deepEqual(lifetime(claude, [long, reply("b", 2, { cacheRead: 500 })]), { ms: 3_600_000, source: "reported by the provider" }, "a turn that only read keeps the tier");
-	assert.deepEqual(cacheState(claude, [reply("a", 1, { cacheWrite: 500 })]), { lifetime: undefined, cached: true, expiresAt: undefined, replied: true });
+	assert.deepEqual(cacheState(claude, [reply("a", 1, { cacheWrite: 500 })], "short"), { lifetime: undefined, cached: true, expiresAt: undefined, replied: true });
 	assert.deepEqual(lifetime(claude, [reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 }, "error")]), { ms: 3_600_000, source: "reported by the provider" }, "a failed turn still reports the tier it wrote");
 	assert.equal(lifetime(claude, [long, compaction]), undefined);
 	const declared = { ...claude, promptCache: { short: 60, long: 7200 } } as Model<Api>;
@@ -186,58 +187,35 @@ test("every Codex seat model compacts at 29 minutes", () => {
 
 test("claude-bridge compacts at 58 minutes on the long tier and keeps a reported 5-minute cache", () => {
 	const haiku = { provider: "claude-bridge", id: "claude-haiku-5-5", api: "claude-bridge" } as Model<Api>;
-	const before = process.env.PI_CACHE_RETENTION;
 
-	try {
-		process.env.PI_CACHE_RETENTION = "long";
-		assert.deepEqual(lifetime(haiku, [reply("a", 1000, { cacheRead: 500 })]), { ms: 3_500_000, source: "measured for this fork" });
-		assert.deepEqual(lifetime(haiku, [reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 })]), { ms: 3_500_000, source: "measured for this fork" });
-		assert.deepEqual(
-			lifetime(haiku, [reply("a", 1, { cacheWrite: 40, cacheWrite1h: 0 })]),
-			{ ms: 300_000, source: "reported by the provider" },
-			"only the long tier is built in, so a reported 5-minute cache keeps its 5 minutes",
-		);
-	} finally {
-		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
-		else {process.env.PI_CACHE_RETENTION = before;}
-	}
+	assert.deepEqual(lifetime(haiku, [reply("a", 1000, { cacheRead: 500 })], "long"), { ms: 3_500_000, source: "measured for this fork" });
+	assert.deepEqual(lifetime(haiku, [reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 })], "long"), { ms: 3_500_000, source: "measured for this fork" });
+	assert.deepEqual(
+		lifetime(haiku, [reply("a", 1, { cacheWrite: 40, cacheWrite1h: 0 })], "long"),
+		{ ms: 300_000, source: "reported by the provider" },
+		"only the long tier is built in, so a reported 5-minute cache keeps its 5 minutes",
+	);
 });
 
 test("built-in lifetimes leave the 20-second lead, so compaction starts at the rule's minute", () => {
 	const cached = [reply("a", 1000, { cacheRead: 500 })];
 	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions" } as Model<Api>;
 	const spark = { provider: "opencode-go", id: "muse-spark-1.3-contributor", api: "openai-completions" } as Model<Api>;
-	const before = process.env.PI_CACHE_RETENTION;
+	const bridge = { provider: "claude-bridge", id: "claude-haiku-5-5", api: "claude-bridge" } as Model<Api>;
+	const minutes = (model: Model<Api>) => (lifetime(model, cached, "long")?.ms ?? 0) - 20_000;
 
-	try {
-		process.env.PI_CACHE_RETENTION = "long";
-		const bridge = { provider: "claude-bridge", id: "claude-haiku-5-5", api: "claude-bridge" } as Model<Api>;
-		const minutes = (model: Model<Api>) => (lifetime(model, cached)?.ms ?? 0) - 20_000;
-
-		assert.equal(minutes(deepseek), 29 * 60_000);
-		assert.equal(minutes(spark), 28 * 60_000);
-		assert.equal(minutes(bridge), 58 * 60_000);
-	} finally {
-		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
-		else {process.env.PI_CACHE_RETENTION = before;}
-	}
+	assert.equal(minutes(deepseek), 29 * 60_000);
+	assert.equal(minutes(spark), 28 * 60_000);
+	assert.equal(minutes(bridge), 58 * 60_000);
 });
 
 test("a declared promptCache still wins over the built-in time", () => {
 	const deepseek = { provider: "opencode-go", id: "deepseek-v4.1-flash", api: "openai-completions", promptCache: { short: 60, long: 7200 } } as Model<Api>;
 	const long = reply("a", 1, { cacheWrite: 500, cacheWrite1h: 500 });
-	const before = process.env.PI_CACHE_RETENTION;
 
-	try {
-		assert.deepEqual(lifetime(deepseek, [long]), { ms: 7_200_000, source: "declared by the model" });
-		delete process.env.PI_CACHE_RETENTION;
-		assert.deepEqual(lifetime(deepseek, [reply("a", 1000, { cacheRead: 500 })]), { ms: 60_000, source: "declared by the model" });
-		process.env.PI_CACHE_RETENTION = "long";
-		assert.deepEqual(lifetime(deepseek, [reply("a", 1000, { cacheRead: 500 })]), { ms: 7_200_000, source: "declared by the model" });
-	} finally {
-		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
-		else {process.env.PI_CACHE_RETENTION = before;}
-	}
+	assert.deepEqual(lifetime(deepseek, [long], "long"), { ms: 7_200_000, source: "declared by the model" });
+	assert.deepEqual(lifetime(deepseek, [reply("a", 1000, { cacheRead: 500 })], "short"), { ms: 60_000, source: "declared by the model" });
+	assert.deepEqual(lifetime(deepseek, [reply("a", 1000, { cacheRead: 500 })], "long"), { ms: 7_200_000, source: "declared by the model" });
 });
 
 test("builtinLifetime reports the built-in time per tier, with no declared promptCache", () => {
@@ -277,20 +255,12 @@ test("under a Chain the built-in time comes from the resolved physical model", (
 	assert.deepEqual(resolved && lifetime(resolved, branch), { ms: 1_760_000, source: "measured for this fork" });
 });
 
-test("Kimi K3 on Moonshot's API caches for 5 minutes, or 1 hour when Pi asks for the longer cache", () => {
+test("Kimi K3 on Moonshot's API caches for 5 minutes, or 1 hour when the session chose the longer cache", () => {
 	const kimi = { provider: "moonshotai", id: "kimi-k3", api: "openai-completions", baseUrl: "https://api.moonshot.ai/v1" } as Model<Api>;
-	const before = process.env.PI_CACHE_RETENTION;
 
-	try {
-		delete process.env.PI_CACHE_RETENTION;
-		assert.deepEqual(kimiLifetime(kimi), { ms: 300_000, source: "Kimi's default" });
-		process.env.PI_CACHE_RETENTION = "long";
-		assert.deepEqual(kimiLifetime(kimi), { ms: 3_600_000, source: "Kimi's 1-hour option" });
-		assert.deepEqual(kimiLifetime({ ...kimi, compat: { supportsLongCacheRetention: false } }), { ms: 300_000, source: "Kimi's default" });
-		assert.equal(kimiLifetime({ ...kimi, id: "kimi-k2.6" }), undefined);
-		assert.equal(kimiLifetime({ ...kimi, provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" }), undefined);
-	} finally {
-		if (before === undefined) {delete process.env.PI_CACHE_RETENTION;}
-		else {process.env.PI_CACHE_RETENTION = before;}
-	}
+	assert.deepEqual(kimiLifetime(kimi), { ms: 300_000, source: "Kimi's default" });
+	assert.deepEqual(kimiLifetime(kimi, "long"), { ms: 3_600_000, source: "Kimi's 1-hour option" });
+	assert.deepEqual(kimiLifetime({ ...kimi, compat: { supportsLongCacheRetention: false } }, "long"), { ms: 300_000, source: "Kimi's default" });
+	assert.equal(kimiLifetime({ ...kimi, id: "kimi-k2.6" }), undefined);
+	assert.equal(kimiLifetime({ ...kimi, provider: "opencode-go", baseUrl: "https://opencode.ai/zen/go/v1" }), undefined);
 });
