@@ -86,9 +86,9 @@ function effectiveModel(ctx: ExtensionContext, entries: Array<SessionEntry>) {
 }
 
 // The facts the cache lifetime rewrite and the shared prompt read from a model: everything in a
-// CacheLifetime but the session's own retention. Two catalog entries that share a model id and
-// API are interchangeable exactly when these agree, because the request is rewritten the same
-// way whichever of them the provider really serves.
+// CacheLifetime but the session's own retention. Two catalog entries that share a model id are
+// interchangeable exactly when these agree, because the request is rewritten the same way
+// whichever of them the provider really serves.
 type LifetimeFacts = Omit<CacheLifetime, "retention">;
 
 // What one request's cache rewrite produced: the payload to send and the shared-prompt key it
@@ -115,28 +115,31 @@ function sameFacts(a: LifetimeFacts, b: LifetimeFacts): boolean {
 }
 
 // The model a provider request actually goes to, tied to the request itself: pi-ai writes the
-// model's id into every payload, and the catalog knows that id. The session's selection is not
-// used, because under a Chain the latest reply can name a different model than the next request.
-// The id and the payload's API shape are the fields the payload carries that tell catalog entries
-// apart. Entries that still share both are duplicates, one per provider (pi-ai 1.10's catalog has
-// 152 such pairs): they stand for each other when every fact the rewrite reads agrees. When they
-// disagree, either could be the physical model, so none is trusted and the caller sends the short
-// lifetime rather than a field one of them might reject.
+// model's id into every payload. The payload's shape alone cannot tie it down, because several
+// APIs build the same shape: OpenAI Responses, Azure Responses and Codex all build an input
+// array, and Anthropic Messages (when it has no system prompt), Chat Completions and Mistral all
+// build a messages array. So the rewrite fails closed: it proceeds only when every model that id
+// could name is built for the API the shape names, and they agree on every fact it reads.
+// Otherwise the payload is left exactly as Pi built it.
 function requestModel(payload: Payload, api: PayloadApi | undefined, ctx: ExtensionContext): Model<Api> | undefined {
 	const id = payloadModelId(payload);
 
-	if (id === undefined) {return undefined;}
+	if (id === undefined || api === undefined) {return undefined;}
 
-	const matches = (model: Model<Api> | undefined): model is Model<Api> => model !== undefined && model.id === id && (api === undefined || model.api === api);
+	// A session whose own model names this id is that model, and no other: under a Chain the
+	// selection is virtual and has another id, so it falls through to the catalog. Its API must
+	// equal the one the shape names: an Anthropic Messages body with no system prompt has the
+	// Chat Completions shape, and Chat Completions fields make Anthropic reject the request.
+	const selected = ctx.model;
 
-	// A physical selection is the request's own model. A Chain's virtual model has another id, so
-	// it never matches here and the catalog below decides.
-	if (matches(ctx.model)) {return ctx.model;}
+	if (selected?.id === id) {return isChatModel(selected) && selected.api === api ? selected : undefined;}
 
-	const candidates = [...new Set(ctx.modelRegistry.getAll().filter(matches))];
+	// Every catalog entry with that id could be the request's model, whatever API it is on, so
+	// they must all be on the shape's API before the shape can be trusted.
+	const candidates = [...new Set(ctx.modelRegistry.getAll().filter((model) => model.id === id))];
 	const [first] = candidates;
 
-	if (first === undefined) {return undefined;}
+	if (first === undefined || !candidates.every((model) => model.api === api)) {return undefined;}
 
 	const facts = lifetimeFacts(first, ctx);
 

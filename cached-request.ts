@@ -314,10 +314,13 @@ export type PayloadApi = "anthropic-messages" | "openai-responses" | "openai-com
 
 // The API a provider request is built for, read from the payload's shape rather than from the
 // session's selected model: under a Chain the selection is virtual and the latest reply can name a
-// different provider than the next request goes to. Each signal is a field pi-ai always writes for
-// that API: the Responses input array, pi-messages' context and options objects, Bedrock's modelId,
-// Anthropic's top-level system array (it moves the system prompt out of messages), and the Chat
-// Completions messages array.
+// different provider than the next request goes to. The shape narrows the API but does not name
+// one: OpenAI Responses, Azure Responses and Codex all write an input array, and Anthropic
+// Messages, Chat Completions and Mistral Conversations all write a messages array (Anthropic adds
+// a top-level system array only when there is a system prompt). Each signal is a field pi-ai
+// writes for that API: the Responses input array, pi-messages' context and options objects,
+// Bedrock's modelId, Anthropic's top-level system array (it moves the system prompt out of
+// messages), and the Chat Completions messages array.
 export function payloadApi(payload: Payload): PayloadApi | undefined {
 	if (Array.isArray(payload.input)) {return "openai-responses";}
 
@@ -342,11 +345,13 @@ export function payloadModelId(payload: Payload): string | undefined {
 // Responses' prompt_cache_options or prompt_cache_retention, Chat Completions'
 // prompt_cache_retention and prompt_cache_key, and pi-messages' options.cacheRetention. The add-on
 // no longer writes PI_CACHE_RETENTION, so Pi builds every request short; this puts the session's
-// own choice back on it. `api` comes from the payload itself (payloadApi), so the fields always
-// match the provider the request actually goes to. A short session, an unknown payload, or a
-// model that opted out is left exactly as Pi built it: Pi's own compat rule already kept its
-// fields short, and a PI_CACHE_RETENTION you set yourself stays untouched. ChatGPT sign-in on
-// OpenAI's endpoint keeps Pi's request too, because that API rejects the Responses cache fields.
+// own choice back on it. `api` comes from the payload itself (payloadApi), and the caller passes a
+// model only when every model the payload could be for is built for `api` and they agree on the
+// facts below, so a field never reaches a provider that rejects it. A short session, an
+// unknown payload, or a model that opted out is left exactly as Pi built it: Pi's own compat rule
+// already kept its fields short, and a PI_CACHE_RETENTION you set yourself stays untouched.
+// ChatGPT sign-in on OpenAI's endpoint keeps Pi's request too, because that API rejects the
+// Responses cache fields.
 export function withCacheLifetime(payload: Payload, api: PayloadApi | undefined, lifetime: CacheLifetime): Payload {
 	if (api === undefined || lifetime.retention !== "long" || !lifetime.supportsLong) {return payload;}
 

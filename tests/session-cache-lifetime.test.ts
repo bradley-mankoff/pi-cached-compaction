@@ -505,11 +505,16 @@ function longCompletionsPayload(): Payload {
 	};
 }
 
+// Each catalog here holds one entry for the request's model id. The second decision ties a
+// request to a model only when every catalog entry with its id is built for the API the payload's
+// shape names, so an entry on a second API would stop the rewrite; a Chain's cross-API ambiguity
+// is covered by the whole-catalog test and the Chain test below. The branch reply still comes from
+// another provider, which is what these tests rule out being used to pick the rewrite.
 test("under a Chain an Anthropic request after a Chat Completions reply gets no Chat Completions fields", async () => {
 	await withEnvironment(undefined, async () => {
 		const session = openSession(true, chain, false, {
 			branch: [assistantReply("openai-completions", "openrouter", "claude-sonnet-5")],
-			catalog: [chain, anthropic, completions],
+			catalog: [chain, anthropic],
 		});
 
 		await session.start();
@@ -521,7 +526,7 @@ test("under a Chain a Chat Completions request after an Anthropic reply gets its
 	await withEnvironment(undefined, async () => {
 		const session = openSession(true, chain, false, {
 			branch: [assistantReply("anthropic-messages", "anthropic", "claude-sonnet-5")],
-			catalog: [chain, anthropic, completions],
+			catalog: [chain, completions],
 		});
 
 		await session.start();
@@ -605,7 +610,7 @@ test("under a Chain a request to a model without the shared prompt keeps its own
 
 test("a Chain's first Anthropic request gets the long lifetime from the payload, with no reply to borrow a model from", async () => {
 	await withEnvironment(undefined, async () => {
-		const session = openSession(true, chain, false, { catalog: [chain, anthropic, completions] });
+		const session = openSession(true, chain, false, { catalog: [chain, anthropic] });
 
 		await session.start();
 		assert.deepEqual(await session.request(anthropicPayload()), expectedAnthropicPayload("1h"));
@@ -614,7 +619,7 @@ test("a Chain's first Anthropic request gets the long lifetime from the payload,
 
 test("a Chain's first Chat Completions request gets the long lifetime from the payload, with no reply to borrow a model from", async () => {
 	await withEnvironment(undefined, async () => {
-		const session = openSession(true, chain, false, { catalog: [chain, anthropic, completions] });
+		const session = openSession(true, chain, false, { catalog: [chain, completions] });
 
 		await session.start();
 		assert.deepEqual(await session.request(completionsPayload()), longCompletionsPayload());
