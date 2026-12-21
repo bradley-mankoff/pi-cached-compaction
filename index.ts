@@ -237,6 +237,11 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	let pendingTranscript: Array<AgentMessage> | undefined;
 	let captured: CapturedRequest | undefined;
+	// True once this instance's session has ended, by its shutdown event or by a captured context
+	// reporting itself stale. Work captured from the session checks it before touching that
+	// context again; the next instance pi creates after a reload or a session replacement
+	// starts with it false, and its own session_start arms the timer on its live context.
+	let sessionEnded = false;
 	let ticker: ReturnType<typeof setInterval> | undefined;
 	let expiryCompaction = false;
 	let compactionTrigger: Trigger | undefined;
@@ -291,12 +296,40 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	});
 	const showCard = (records: Array<TraceRecord>) => pi.appendEntry<{ records: Array<TraceRecord> }>(CARD_TYPE, { records });
 
-	const stopTimer = (ctx: ExtensionContext) => {
+	// Pi's stale-context error, named by its opening words so any longer explanation pi adds
+	// after them still counts as the same error.
+	const STALE_CONTEXT_ERROR_PREFIX = "This extension ctx is stale after session replacement or reload";
+
+	const isStaleContextError = (cause: unknown): boolean => cause instanceof Error && cause.message.startsWith(STALE_CONTEXT_ERROR_PREFIX);
+
+	// Ends this instance's session when `error` is pi reporting its captured context stale, and
+	// says whether it did, so each catch below stops quietly in one line instead of repeating
+	// the same stale check and flag assignment.
+	const endSessionIfStale = (cause: unknown): boolean => {
+		if (!isStaleContextError(cause)) {return false;}
+
+		sessionEnded = true;
+
+		return true;
+	};
+
+	// Stopping the timer needs no extension context: clearing the interval and our own record
+	// of the shown status happen without touching one, so a stop can never fail because the
+	// context has gone stale. Clearing the footer's status line does need a live context, so
+	// callers that have one pass it; a stale one stops silently and leaves the line to pi's own
+	// redraw for the session that replaces this one.
+	const stopTimer = (ctx?: ExtensionContext) => {
 		clearInterval(ticker);
 		ticker = undefined;
 		shownStatusText = undefined;
 
-		if (ctx.hasUI) {ctx.ui.setStatus(COUNTDOWN_STATUS_KEY, undefined);}
+		if (ctx === undefined) {return;}
+
+		try {
+			if (ctx.hasUI) {ctx.ui.setStatus(COUNTDOWN_STATUS_KEY, undefined);}
+		} catch (error) {
+			if (!endSessionIfStale(error)) {throw error;}
+		}
 	};
 
 	const forget = (ctx: ExtensionContext) => {
@@ -343,20 +376,41 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			ctx.ui.notify(`Prompt cache expires in ${secondsLeft}s with ${formatTokens(contextTokens)} tokens of context. Compacting now, while the cache is warm.`, "info");
 		}
 
+		// These callbacks fire after this call returns, possibly after pi has discarded the
+		// context they captured. A callback whose session has ended does nothing further: it
+		// does not restart the timer against the discarded context and does not throw.
 		ctx.compact({
 			onComplete: () => {
+				if (sessionEnded) {return;}
+
 				expiryCompaction = false;
 			},
 			onError: () => {
+				if (sessionEnded) {return;}
+
 				expiryCompaction = false;
 
-				if (ctx.isIdle()) {startTimer(ctx, false);}
+				try {
+					if (ctx.isIdle()) {startTimer(ctx, false);}
+				} catch (error) {
+					if (!endSessionIfStale(error)) {throw error;}
+
+					stopTimer();
+				}
 			},
 		});
 	};
 
+	// The timer restarts only from an event carrying a live context, or from a compaction
+	// callback that has checked its captured context is still live. An ended session's
+	// instance never arms a timer again; pi creates a fresh instance, with this flag false,
+	// for the session that replaces it.
 	const startTimer = (ctx: ExtensionContext, compactAtExpiry = true) => {
+		if (sessionEnded) {return;}
+
 		stopTimer(ctx);
+
+		if (sessionEnded) {return;}
 
 		const readCache = () => {
 			const branch = ctx.sessionManager.getBranch();
@@ -365,7 +419,17 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			return isChatModel(model) ? cacheState(model, branch, retention, captured?.carried) : undefined;
 		};
 
-		const first = readCache();
+		let first: ReturnType<typeof readCache>;
+
+		try {
+			first = readCache();
+		} catch (error) {
+			if (!endSessionIfStale(error)) {throw error;}
+
+			stopTimer();
+
+			return;
+		}
 
 		if (first?.expiresAt === undefined || first.lifetime === undefined) {return;}
 
@@ -375,42 +439,60 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		let attempted = !compactAtExpiry;
 
 		const tick = () => {
-			if (++ticks % 15 === 0 || expiresAt - Date.now() <= EXPIRY_LEAD_MS) {
-				const state = readCache();
+			if (sessionEnded) {
+				stopTimer();
 
-				if (state?.expiresAt !== undefined && state.lifetime !== undefined) {
-					expiresAt = state.expiresAt;
-					lifetimeMs = state.lifetime.ms;
-				}
+				return;
 			}
-
-			const remaining = expiresAt - Date.now();
-			let autoCompactionOn: boolean;
 
 			try {
-				autoCompactionOn = readAutoCompactionOn(ctx);
-			} catch {
-				// Unreadable settings keep the countdown; compactBeforeExpiry reports the failure when it runs.
-				autoCompactionOn = true;
-			}
+				if (++ticks % 15 === 0 || expiresAt - Date.now() <= EXPIRY_LEAD_MS) {
+					const state = readCache();
 
-			const display = countdownStatus(autoCompactionOn, remaining, lifetimeMs, config.countdown);
-
-			if (ctx.hasUI) {
-				const statusText = display.tone === "plain" ? display.text : ctx.ui.theme.fg(display.tone, display.text);
-
-				if (statusText !== shownStatusText) {
-					shownStatusText = statusText;
-					ctx.ui.setStatus(COUNTDOWN_STATUS_KEY, statusText);
+					if (state?.expiresAt !== undefined && state.lifetime !== undefined) {
+						expiresAt = state.expiresAt;
+						lifetimeMs = state.lifetime.ms;
+					}
 				}
-			}
 
-			if (remaining <= 0) {
-				clearInterval(ticker);
-				ticker = undefined;
-			} else if (remaining <= EXPIRY_LEAD_MS && !attempted) {
-				attempted = true;
-				compactBeforeExpiry(ctx, remaining);
+				const remaining = expiresAt - Date.now();
+				let autoCompactionOn: boolean;
+
+				try {
+					autoCompactionOn = readAutoCompactionOn(ctx);
+				} catch (error) {
+					// A stale context is not unreadable settings: let the outer catch end the session.
+					if (isStaleContextError(error)) {throw error;}
+
+					// Unreadable settings keep the countdown; compactBeforeExpiry reports the failure when it runs.
+					autoCompactionOn = true;
+				}
+
+				const display = countdownStatus(autoCompactionOn, remaining, lifetimeMs, config.countdown);
+
+				if (ctx.hasUI) {
+					const statusText = display.tone === "plain" ? display.text : ctx.ui.theme.fg(display.tone, display.text);
+
+					if (statusText !== shownStatusText) {
+						shownStatusText = statusText;
+						ctx.ui.setStatus(COUNTDOWN_STATUS_KEY, statusText);
+					}
+				}
+
+				if (remaining <= 0) {
+					clearInterval(ticker);
+					ticker = undefined;
+				} else if (remaining <= EXPIRY_LEAD_MS && !attempted) {
+					attempted = true;
+					compactBeforeExpiry(ctx, remaining);
+				}
+			} catch (error) {
+				if (!endSessionIfStale(error)) {throw error;}
+
+				// The captured context is gone: stop quietly, with no status update, no
+				// compaction attempt, no rescheduling and no error, and never tick against
+				// that context again. Only a live event on a live instance starts a timer.
+				stopTimer();
 			}
 		};
 
@@ -468,6 +550,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (event.message.thinkingLevel !== undefined) {captured.thinkingLevel = event.message.thinkingLevel;}
 	});
 	pi.on("session_start", (_event, ctx) => {
+		// A session_start carries a live context, including after a reload, so this instance's
+		// session is live again from here and its timer runs on the context this event carried.
+		sessionEnded = false;
 		retention = sessionRetention(config.cacheRetention === "long", ctx.hasUI);
 		startTimer(ctx);
 	});
@@ -487,8 +572,18 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		});
 
 		// Pi redraws the chat after this handler returns; appending now would put the card above the summary.
+		// The deferred append goes through the extension API captured here, so a session that
+		// has ended by the time it fires shows no card and raises no error.
 		const records = decision ? [decision, result] : [result];
-		setTimeout(() => showCard(records), 0);
+		setTimeout(() => {
+			if (sessionEnded) {return;}
+
+			try {
+				showCard(records);
+			} catch (error) {
+				if (!endSessionIfStale(error)) {throw error;}
+			}
+		}, 0);
 		decision = undefined;
 		compactionTrigger = undefined;
 		forget(ctx);
@@ -506,7 +601,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		forget(ctx);
 		startTimer(ctx);
 	});
-	pi.on("session_shutdown", (_event, ctx) => stopTimer(ctx));
+	// Stopping at shutdown needs no extension context: pi discards this instance's context
+	// as the session ends, and the timer must stop without touching it.
+	pi.on("session_shutdown", () => {
+		sessionEnded = true;
+		stopTimer();
+	});
 
 	const checkCachedPath = (entries: Array<SessionEntry>, model: Model<Api> | undefined): CachedPath | { reason: string } => {
 		const request = captured;
