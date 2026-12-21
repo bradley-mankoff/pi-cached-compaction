@@ -361,6 +361,24 @@ test("after a reload the new instance shows its countdown on the new context", a
 	});
 });
 
+test("an instance whose session has ended never arms its countdown again, even when it receives another session_start", async () => {
+	await withAgentDir(async (dir) => {
+		const first = openSession(dir, [assistantAt(Date.now())], "first");
+
+		await first.start("startup");
+		assert.ok(first.statuses.length > 0, "the countdown is showing before the shutdown");
+
+		await first.shutdown("reload");
+		const statusCountWhenEnded = first.statuses.length;
+
+		// Pi gives a replacement session a new extension instance, so this same ended instance
+		// must stay ended: a later session_start on it arms no timer and clears no guard that
+		// callbacks captured from its session rely on.
+		await first.start("reload");
+		assert.equal(first.statuses.length, statusCountWhenEnded, "the ended instance showed no countdown again");
+	});
+});
+
 test("compaction at cache expiry after a reload compacts on the live second context, never the discarded first", async () => {
 	await withAgentDir(async (dir) => {
 		const first = openSession(dir, [assistantAt(Date.now())], "first");

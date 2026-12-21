@@ -550,9 +550,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (event.message.thinkingLevel !== undefined) {captured.thinkingLevel = event.message.thinkingLevel;}
 	});
 	pi.on("session_start", (_event, ctx) => {
-		// A session_start carries a live context, including after a reload, so this instance's
-		// session is live again from here and its timer runs on the context this event carried.
-		sessionEnded = false;
+		if (sessionEnded) {return;}
+
 		retention = sessionRetention(config.cacheRetention === "long", ctx.hasUI);
 		startTimer(ctx);
 	});
