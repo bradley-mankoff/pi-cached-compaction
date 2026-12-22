@@ -7,7 +7,7 @@ import type { Api, AssistantMessage, Model, ModelsSimpleStreamOptions, Usage } f
 // oxlint-disable-next-line import/no-namespace -- Pi 1.7 exports no FooterComponent, so a named import would stop the add-on loading there.
 import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext, ModelSelectEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, isVirtualModel, promptCacheKeyDisabled, resolveEffectiveModel, resolveMessageModel, supportsLongCache } from "./cache-state.ts";
 import type { CacheRetention, CacheState, CarriedCache } from "./cache-state.ts";
@@ -42,6 +42,8 @@ interface CachedPath {
 	cache: CacheState;
 }
 
+function isChatModel(model: Model<Api> | undefined): model is Model<Api>;
+function isChatModel(model: unknown): model is Model<Api>;
 function isChatModel(model: unknown): model is Model<Api> {
 	return isPlainObject(model) && typeof model.api === "string" && (model.type === undefined || model.type === "chat");
 }
@@ -84,19 +86,20 @@ function findModel(ctx: ExtensionContext) {
 
 // The model the add-on reasons about. Under a virtual selection (pi 1.8 chains) ctx.model names the
 // virtual model, which declares no cache lifetime, so the physical model of the latest successful reply stands in.
-function effectiveModel(ctx: ExtensionContext, entries: Array<SessionEntry>) {
-	return resolveEffectiveModel(ctx.model, entries, findModel(ctx));
+// A caller comparing a selection other than the current one passes that selection explicitly.
+function effectiveModel(ctx: ExtensionContext, entries: Array<SessionEntry>, selected: Model<Api> | undefined = ctx.model) {
+	return resolveEffectiveModel(selected, entries, findModel(ctx));
 }
 
 // The physical model a selection stands for: a real catalog model itself, and under a virtual
 // (Chain) selection the model of the last successful reply, resolved as the countdown resolves
 // it. Undefined when no reply names one, because then there is no physical model to compare.
 function physicalModel(selected: Model<Api> | undefined, ctx: ExtensionContext, entries: Array<SessionEntry>): Model<Api> | undefined {
-	if (selected === undefined || (selected.type !== undefined && selected.type !== "chat")) {return undefined;}
+	if (!isChatModel(selected)) {return undefined;}
 
 	if (!isVirtualModel(selected)) {return selected;}
 
-	const resolved = resolveEffectiveModel(selected, entries, findModel(ctx));
+	const resolved = effectiveModel(ctx, entries, selected);
 
 	return resolved !== undefined && !isVirtualModel(resolved) ? resolved : undefined;
 }
@@ -105,8 +108,10 @@ function physicalModel(selected: Model<Api> | undefined, ctx: ExtensionContext, 
 // on both sides, even when the seat login behind them differs. A move between two different Chain
 // roles forgets, because no reply on the incoming role exists yet: the last reply belongs to the
 // outgoing role, so the incoming physical model cannot be established from it. Any side whose
-// physical model cannot be determined forgets as well.
-function physicalModelUnchanged(event: ModelSelectEvent, ctx: ExtensionContext, entries: Array<SessionEntry>): boolean {
+// physical model cannot be determined forgets as well. The event type is named through the
+// namespace import, like the FooterComponent read below, because Pi versions differ in their
+// named exports.
+function physicalModelUnchanged(event: piCodingAgent.ModelSelectEvent, ctx: ExtensionContext, entries: Array<SessionEntry>): boolean {
 	const before = event.previousModel;
 	const after = event.model;
 
