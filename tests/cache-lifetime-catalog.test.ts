@@ -350,6 +350,13 @@ function describeDifference(sent: Payload, base: Payload): string {
 // fails a test someone must accept: an entry wrong in both tables would otherwise move models on
 // or off the list with no failure. Re-pin after an intended change with
 // UPDATE_CATALOG_SHORT_LIST=1 node --experimental-strip-types --test tests/cache-lifetime-catalog.test.ts
+// Re-pinned for pi 1.11.0, verified against its builtin catalog (1,752 entries): the direct
+// passes gained google/gemini-helium and opencode/gemini-helium, both google-generative-ai
+// entries in 1.11.0 whose Pi payload shape names no API, so they keep the short payload when
+// directly selected as well as under a Chain. The Chain passes also gained entries 1.11.0 adds
+// (for example azure/gpt-6-luna-healthcare) and lost ids it no longer serves (for example
+// azure/gpt-5) or serves only in a form whose entries now agree. The long- and short-session
+// payload tests in this file pass unchanged at 1.11.0, so no new entry needed a runtime change.
 const SHORT_LIST_FILE = new URL("./cache-lifetime-catalog.short-list.json", import.meta.url);
 
 async function shortList(pass: CatalogPass): Promise<Array<string>> {
