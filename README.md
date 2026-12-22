@@ -196,7 +196,7 @@ Where the two cost about the same, the difference is in what the summary was wri
 
 `/compact`, Pi's automatic compaction, and compacting before expiry all go through the same checks. The cached path is taken only when all four hold:
 
-1. Same model as the last request, and the conversation only grew since then. New messages and extension notices are fine. Edits, `/tree`, a model switch, or a context overflow are not.
+1. Same model as the last request, and the conversation only grew since then. New messages and extension notices are fine. Edits, `/tree`, a switch to a different physical model, or a context overflow are not. A Chain seat switch under the same physical model keeps the captured request, and every check below still decides whether it may be reused.
 2. The last request used the cache, and the cache hasn't expired.
 3. The instruction can quote where the kept messages start (below).
 4. The rebuilt request is identical to the last one up to the new part. This runs on the exact request Pi would send, using Pi's own serializer, so a different thinking level (on most models), an edited message, or a field another extension changed all count. Nothing is sent when it fails.
