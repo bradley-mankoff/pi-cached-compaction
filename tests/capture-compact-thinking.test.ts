@@ -726,6 +726,44 @@ test("a Chain move to a different role forgets the capture and threshold compact
 	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
 });
 
+// A move from a direct model into a Chain forgets as well, even though the last reply still
+// resolves to the same physical model: that reply belongs to the outgoing direct model, and no
+// reply on the incoming Chain role exists yet, so the incoming physical model cannot be
+// established from it.
+test("a move from a direct model into a Chain forgets the capture and threshold compaction falls back", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const physical = testModel("anthropic-messages", "test", "m", 32_000);
+	const chain = chainModel("pm");
+
+	const outcome = await withCompactionHarness(
+		{
+			model: physical,
+			assistantMessage: assistantMessage(physical),
+			sessionLevel: "low",
+			sessionId: "direct-to-chain-session",
+			catalog: [physical, chain],
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(chain);
+			await harness.modelSelectHandler({ type: "model_select", model: chain, previousModel: physical, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
+});
+
 // A seat switch to another login for the same provider and model id keeps the capture: the
 // physical model is the provider and model id, and those are unchanged across the switch.
 test("a seat switch to another login for the same provider and model id keeps the capture for threshold compaction", async () => {

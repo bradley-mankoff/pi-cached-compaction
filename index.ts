@@ -105,9 +105,10 @@ function physicalModel(selected: Model<Api> | undefined, ctx: ExtensionContext, 
 }
 
 // Whether the physical model is unchanged across a model change: the same provider and model id
-// on both sides, even when the seat login behind them differs. A move between two different Chain
-// roles forgets, because no reply on the incoming role exists yet: the last reply belongs to the
-// outgoing role, so the incoming physical model cannot be established from it. Any side whose
+// on both sides, even when the seat login behind them differs. A move into a Chain role that was
+// not already selected forgets — from another Chain role, as before, and from a direct model
+// alike — because no reply on the incoming role exists yet: the last reply belongs to the
+// outgoing selection, so the incoming physical model cannot be established from it. Any side whose
 // physical model cannot be determined forgets as well. The event type is named through the
 // namespace import, like the FooterComponent read below, because Pi versions differ in their
 // named exports.
@@ -117,7 +118,7 @@ function physicalModelUnchanged(event: piCodingAgent.ModelSelectEvent, ctx: Exte
 
 	if (before === undefined) {return false;}
 
-	if (isVirtualModel(before) && isVirtualModel(after) && (before.provider !== after.provider || before.id !== after.id)) {return false;}
+	if (isVirtualModel(after) && (!isVirtualModel(before) || before.provider !== after.provider || before.id !== after.id)) {return false;}
 
 	const beforePhysical = physicalModel(before, ctx, entries);
 	const afterPhysical = physicalModel(after, ctx, entries);
