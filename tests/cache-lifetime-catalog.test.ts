@@ -5,8 +5,10 @@ import { join } from "node:path";
 import test, { after, before } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeContext } from "@earendil-works/pi-ai";
-import type { Api, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { builtinModels, getBuiltinModels, getBuiltinProviders, googleAiUltraProvider } from "@earendil-works/pi-ai/providers/all";
+import type { Api, Context, Model, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { builtinModels, getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
+// oxlint-disable-next-line import/no-namespace -- Pi 1.7 exports no googleAiUltraProvider, so a named import would stop this test file loading there.
+import * as piAiProvidersAll from "@earendil-works/pi-ai/providers/all";
 import type {
 	BeforeProviderRequestEvent,
 	BeforeProviderRequestEventResult,
@@ -51,10 +53,13 @@ after(() => {
 const catalog = getBuiltinProviders().flatMap((provider) => getBuiltinModels(provider)) as Array<Model<Api>>;
 
 // The provider implementations build payloads without auth. `builtinModels()` registers every
-// built-in provider but google-ai-ultra, whose models are still in the catalog above.
+// built-in provider but google-ai-ultra, whose models are still in the catalog above, so where
+// that provider exists it is registered here. Pi 1.7 exports no google-ai-ultra provider and
+// ships no models for it, so the read below finds none there and the registration is skipped.
+const googleAiUltraProvider = (piAiProvidersAll as { googleAiUltraProvider?: (options: { clientId: string; clientSecret: string }) => Provider }).googleAiUltraProvider;
 const piModels = builtinModels();
 
-piModels.setProvider(googleAiUltraProvider({ clientId: "test", clientSecret: "test" }));
+if (googleAiUltraProvider) {piModels.setProvider(googleAiUltraProvider({ clientId: "test", clientSecret: "test" }));}
 
 // The Codex API reads its account id from the token, so a test token carries one.
 const CODEX_TOKEN = ["e30", Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "account" } })).toString("base64url"), "sig"].join(".");
@@ -345,6 +350,13 @@ function describeDifference(sent: Payload, base: Payload): string {
 // fails a test someone must accept: an entry wrong in both tables would otherwise move models on
 // or off the list with no failure. Re-pin after an intended change with
 // UPDATE_CATALOG_SHORT_LIST=1 node --experimental-strip-types --test tests/cache-lifetime-catalog.test.ts
+// Re-pinned for pi 1.11.0, verified against its builtin catalog (1,752 entries): the direct
+// passes gained google/gemini-helium and opencode/gemini-helium, both google-generative-ai
+// entries in 1.11.0 whose Pi payload shape names no API, so they keep the short payload when
+// directly selected as well as under a Chain. The Chain passes also gained entries 1.11.0 adds
+// (for example azure/gpt-6-luna-healthcare) and lost ids it no longer serves (for example
+// azure/gpt-5) or serves only in a form whose entries now agree. The long- and short-session
+// payload tests in this file pass unchanged at 1.11.0, so no new entry needed a runtime change.
 const SHORT_LIST_FILE = new URL("./cache-lifetime-catalog.short-list.json", import.meta.url);
 
 async function shortList(pass: CatalogPass): Promise<Array<string>> {

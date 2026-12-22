@@ -783,13 +783,22 @@ test("under a Chain the countdown shows Muse Spark's measured time whichever sam
 	});
 });
 
-test("under a Chain Muse Spark counts down its measured 28 minutes with the real catalog entries", async () => {
-	await withEnvironment(undefined, async () => {
-		const all = getBuiltinProviders().flatMap((provider) => getBuiltinModels(provider)) as Array<Model<Api>>;
-		const spark = all.filter((model) => model.id === "muse-spark-1.3-contributor");
+// At pi 1.11.0 the builtin catalog no longer serves muse-spark-1.3-contributor on any
+// provider, so no real entry pair matches the measured rule's key (opencode-go plus that id,
+// in cache-state.ts) and real entries cannot drive the countdown case above. What 1.11.0
+// actually contains, verified against its builtin catalog: muse-spark-1.3 on meta and on
+// opencode, both openai-responses, and no Spark entry at all on opencode-go. The synthetic
+// case above keeps covering the countdown behaviour with entries that match the measured key.
+test("the pi 1.11.0 catalog serves no Muse Spark contributor entry on any provider", () => {
+	const all = getBuiltinProviders().flatMap((provider) => getBuiltinModels(provider)) as Array<Model<Api>>;
 
-		assert.deepEqual([...new Set(spark.map((model) => model.provider))].sort(), ["meta", "opencode-go"], "the real catalog serves Muse Spark on meta and opencode-go");
-		assert.match(await sparkCountdown([chain, ...spark]), /^⏱ 28m$/);
-		assert.match(await sparkCountdown([chain, ...[...spark].reverse()]), /^⏱ 28m$/);
-	});
+	assert.deepEqual(all.filter((model) => model.id === "muse-spark-1.3-contributor"), [], "1.11.0 serves no muse-spark-1.3-contributor entry on any provider");
+});
+
+test("the pi 1.11.0 catalog serves Muse Spark 1.3 on meta and opencode, both writing the Responses shape", () => {
+	const all = getBuiltinProviders().flatMap((provider) => getBuiltinModels(provider)) as Array<Model<Api>>;
+	const spark = all.filter((model) => model.id === "muse-spark-1.3");
+
+	assert.deepEqual([...new Set(spark.map((model) => model.provider))].sort(), ["meta", "opencode"], "the real catalog serves Muse Spark 1.3 on meta and opencode");
+	assert.ok(spark.every((model) => model.api === "openai-responses"), "both Muse Spark 1.3 entries write the Responses shape");
 });

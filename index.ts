@@ -9,7 +9,7 @@ import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, promptCacheKeyDisabled, resolveEffectiveModel, resolveMessageModel, supportsLongCache } from "./cache-state.ts";
+import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, isVirtualModel, promptCacheKeyDisabled, resolveEffectiveModel, resolveMessageModel, supportsLongCache } from "./cache-state.ts";
 import type { CacheRetention, CacheState, CarriedCache } from "./cache-state.ts";
 import { apiBuildsBody, carriedCacheTier, checkpointSummary, isPlainObject, keptStart, messageArrayKey, payloadApi, payloadModelId, piCompactionInput, summaryInstruction, summaryPayload, thinkingLevelFromPayload, trailingMessages, withCacheLifetime, withSharedPrefixCache } from "./cached-request.ts";
 import type { CachedPrefix, CacheLifetime, Payload, PayloadApi, PrefixMismatch } from "./cached-request.ts";
@@ -42,6 +42,8 @@ interface CachedPath {
 	cache: CacheState;
 }
 
+function isChatModel(model: Model<Api> | undefined): model is Model<Api>;
+function isChatModel(model: unknown): model is Model<Api>;
 function isChatModel(model: unknown): model is Model<Api> {
 	return isPlainObject(model) && typeof model.api === "string" && (model.type === undefined || model.type === "chat");
 }
@@ -84,8 +86,44 @@ function findModel(ctx: ExtensionContext) {
 
 // The model the add-on reasons about. Under a virtual selection (pi 1.8 chains) ctx.model names the
 // virtual model, which declares no cache lifetime, so the physical model of the latest successful reply stands in.
-function effectiveModel(ctx: ExtensionContext, entries: Array<SessionEntry>) {
-	return resolveEffectiveModel(ctx.model, entries, findModel(ctx));
+// A caller comparing a selection other than the current one passes that selection explicitly.
+function effectiveModel(ctx: ExtensionContext, entries: Array<SessionEntry>, selected: Model<Api> | undefined = ctx.model) {
+	return resolveEffectiveModel(selected, entries, findModel(ctx));
+}
+
+// The physical model a selection stands for: a real catalog model itself, and under a virtual
+// (Chain) selection the model of the last successful reply, resolved as the countdown resolves
+// it. Undefined when no reply names one, because then there is no physical model to compare.
+function physicalModel(selected: Model<Api> | undefined, ctx: ExtensionContext, entries: Array<SessionEntry>): Model<Api> | undefined {
+	if (!isChatModel(selected)) {return undefined;}
+
+	if (!isVirtualModel(selected)) {return selected;}
+
+	const resolved = effectiveModel(ctx, entries, selected);
+
+	return resolved !== undefined && !isVirtualModel(resolved) ? resolved : undefined;
+}
+
+// Whether the physical model is unchanged across a model change: the same provider and model id
+// on both sides, even when the seat login behind them differs. A move into a Chain role that was
+// not already selected forgets — from another Chain role, as before, and from a direct model
+// alike — because no reply on the incoming role exists yet: the last reply belongs to the
+// outgoing selection, so the incoming physical model cannot be established from it. Any side whose
+// physical model cannot be determined forgets as well. The event type is named through the
+// namespace import, like the FooterComponent read below, because Pi versions differ in their
+// named exports.
+function physicalModelUnchanged(event: piCodingAgent.ModelSelectEvent, ctx: ExtensionContext, entries: Array<SessionEntry>): boolean {
+	const before = event.previousModel;
+	const after = event.model;
+
+	if (before === undefined) {return false;}
+
+	if (isVirtualModel(after) && (!isVirtualModel(before) || before.provider !== after.provider || before.id !== after.id)) {return false;}
+
+	const beforePhysical = physicalModel(before, ctx, entries);
+	const afterPhysical = physicalModel(after, ctx, entries);
+
+	return beforePhysical !== undefined && afterPhysical !== undefined && beforePhysical.provider === afterPhysical.provider && beforePhysical.id === afterPhysical.id;
 }
 
 // The facts the cache lifetime rewrite and the shared prompt read from a model: everything in a
@@ -595,7 +633,14 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		decision = undefined;
 		compactionTrigger = undefined;
 	});
-	pi.on("model_select", (_event, ctx) => forget(ctx));
+	// A model change forgets the capture only when the physical model changed across it. A Chain
+	// seat switch under the same physical model keeps the capture and its pending transcript and
+	// leaves the countdown running on the same cache state; every other change forgets as before.
+	pi.on("model_select", (event, ctx) => {
+		if (physicalModelUnchanged(event, ctx, ctx.sessionManager.getBranch())) {return;}
+
+		forget(ctx);
+	});
 	pi.on("session_tree", (_event, ctx) => {
 		forget(ctx);
 		startTimer(ctx);

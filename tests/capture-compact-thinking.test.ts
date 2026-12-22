@@ -17,6 +17,7 @@ import type {
 	MessageEndEvent,
 	MessageEndEventResult,
 	MessageStartEvent,
+	ModelSelectEvent,
 	RegisteredCommand,
 	SessionBeforeCompactEvent,
 	SessionBeforeCompactResult,
@@ -40,6 +41,8 @@ type SessionBeforeCompactHandler = ExtensionHandler<SessionBeforeCompactEvent, S
 
 type SessionStartHandler = ExtensionHandler<SessionStartEvent>;
 
+type ModelSelectHandler = ExtensionHandler<ModelSelectEvent>;
+
 interface CompactOutcome {
 	compacted: boolean;
 	reasoning: ThinkingLevel | undefined;
@@ -55,6 +58,12 @@ interface CompactionHarness {
 	messageStartHandler: MessageStartHandler;
 	messageEndHandler: MessageEndHandler;
 	sessionStartHandler: SessionStartHandler;
+	modelSelectHandler: ModelSelectHandler;
+	// Pi sets the new selection before it fires model_select, so a scenario changes the selection
+	// here first and fires the event after, as pi does.
+	setModel: (model: Model<Api>) => void;
+	// The footer status texts the scenario's ctx.ui received, in order, when hasUI is set.
+	statuses: Array<string | undefined>;
 	compact: () => Promise<CompactOutcome>;
 }
 
@@ -65,6 +74,10 @@ interface HarnessOptions {
 	sessionId: string;
 	summaryStopReason?: AssistantMessage["stopReason"];
 	hasUI?: boolean;
+	// The model catalog find() and getAll() answer from. Scenarios that resolve a physical model
+	// from a reply under a virtual selection pass the whole catalog here; without it, find answers
+	// with the scenario's own model, as before.
+	catalog?: Array<Model<Api>>;
 	onSummaryRequest?: (options: ModelsSimpleStreamOptions | undefined, model: Model<Api>) => void;
 }
 
@@ -88,6 +101,18 @@ function testModel(api: Api, provider: string, id: string, maxTokens = 10_000): 
 // only where it passes a different id, for the other-model final message.
 function bridgeModel(id = "claude-haiku-5-5", maxTokens = 10_000): Model<Api> {
 	return testModel("claude-bridge", "claude-bridge", id, maxTokens);
+}
+
+// A virtual Chain role as pi 1.8 registers one: a selectable catalog entry under the pi-virtual
+// api, named for its role, routing each request to a physical model.
+function chainModel(id = "pm"): Model<Api> {
+	return testModel("pi-virtual", "chain", id);
+}
+
+// The same physical model reached through a second seat login: identical provider and model id,
+// only the login behind it differs, so a switch to it is a seat switch and not a model change.
+function otherSeat(model: Model<Api>): Model<Api> {
+	return { ...model, baseUrl: "https://seat-b.test.example", name: "Test Model Seat B" };
 }
 
 // An assistant reply for the given model, as it sits in the session entries. The bridge scenarios
@@ -163,6 +188,8 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 		let messageEndHandler: MessageEndHandler | undefined;
 		let sessionBeforeCompactHandler: SessionBeforeCompactHandler | undefined;
 		let sessionStartHandler: SessionStartHandler | undefined;
+		let modelSelectHandler: ModelSelectHandler | undefined;
+		const statuses: Array<string | undefined> = [];
 
 		function testOn(event: "context_with_system", handler: ContextHandler): () => void;
 		function testOn(event: "before_provider_request", handler: BeforeProviderRequestHandler): () => void;
@@ -170,9 +197,10 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 		function testOn(event: "message_end", handler: MessageEndHandler): () => void;
 		function testOn(event: "session_before_compact", handler: SessionBeforeCompactHandler): () => void;
 		function testOn(event: "session_start", handler: SessionStartHandler): () => void;
+		function testOn(event: "model_select", handler: ModelSelectHandler): () => void;
 		function testOn(
 			event: string,
-			handler: ContextHandler | BeforeProviderRequestHandler | MessageStartHandler | MessageEndHandler | SessionBeforeCompactHandler | SessionStartHandler,
+			handler: ContextHandler | BeforeProviderRequestHandler | MessageStartHandler | MessageEndHandler | SessionBeforeCompactHandler | SessionStartHandler | ModelSelectHandler,
 		): () => void {
 			if (event === "context_with_system") {
 				contextHandler = handler as ContextHandler;
@@ -186,6 +214,8 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 				sessionBeforeCompactHandler = handler as SessionBeforeCompactHandler;
 			} else if (event === "session_start") {
 				sessionStartHandler = handler as SessionStartHandler;
+			} else if (event === "model_select") {
+				modelSelectHandler = handler as ModelSelectHandler;
 			}
 
 			return () => {};
@@ -201,8 +231,8 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 				getSessionFile: (): string | undefined => join(dir, "sessions", `${options.sessionId}.jsonl`),
 			} as ExtensionContext["sessionManager"],
 			modelRegistry: {
-				find: (_provider: string, _modelId: string): Model<Api> | undefined => options.model,
-				getAll: (): Array<Model<Api>> => [options.model],
+				find: (provider: string, modelId: string): Model<Api> | undefined => options.catalog ? options.catalog.find((entry) => entry.provider === provider && entry.id === modelId) : options.model,
+				getAll: (): Array<Model<Api>> => options.catalog ?? [options.model],
 				isUsingOAuth: (_model: Model<Api>): boolean => false,
 				streamSimple: (streamModel: Model<Api>, _context: Context, streamOptions?: ModelsSimpleStreamOptions) => {
 					seenReasoning = streamOptions?.reasoning;
@@ -217,7 +247,9 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 		if (ctx.hasUI) {
 			Object.defineProperty(ctx, "ui", {
 				value: {
-					setStatus: (): void => {},
+					setStatus: (_key: string, text: string | undefined): void => {
+						statuses.push(text);
+					},
 					notify: (): void => {},
 					theme: { fg: (_tone: string, text: string): string => text },
 				},
@@ -240,6 +272,7 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 		assert.ok(messageEndHandler);
 		assert.ok(sessionBeforeCompactHandler);
 		assert.ok(sessionStartHandler);
+		assert.ok(modelSelectHandler);
 
 		const compactHandler = sessionBeforeCompactHandler;
 
@@ -251,6 +284,11 @@ async function withCompactionHarness<T>(options: HarnessOptions, run: (harness: 
 			messageStartHandler,
 			messageEndHandler,
 			sessionStartHandler,
+			modelSelectHandler,
+			setModel: (model) => {
+				ctx.model = model;
+			},
+			statuses,
 			compact: async (): Promise<CompactOutcome> => {
 				const compactResult = (await compactHandler(
 					{
@@ -541,4 +579,426 @@ test("the add-on's summary request carries the session's cache lifetime", async 
 	const messages = sent.messages;
 	assert.ok(Array.isArray(messages));
 	assert.deepEqual(messages[1], { role: "user", content: [{ type: "text", text: "summarize the above", cache_control: { type: "ephemeral", ttl: "1h" } }] });
+});
+
+// A Chain seat switch between turns arrives here as a model_select that re-selects the same Chain
+// role: the selection names the same virtual model, and the physical model of the last reply is
+// unchanged, so the request captured on that reply must survive for threshold compaction.
+test("threshold compaction takes the cached path after a Chain seat switch under the same physical model", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const physical = testModel("anthropic-messages", "test", "m", 32_000);
+	const chain = chainModel("pm");
+
+	const outcome = await withCompactionHarness(
+		{
+			model: chain,
+			assistantMessage: assistantMessage(physical),
+			sessionLevel: "low",
+			sessionId: "chain-seat-switch-session",
+			catalog: [chain, physical],
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(chain);
+			await harness.modelSelectHandler({ type: "model_select", model: chain, previousModel: chain, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "cached");
+});
+
+// The other side of the seat-switch rule: a model change to a different provider is a different
+// physical model, so the capture is forgotten and threshold compaction falls back to Pi with the
+// no-request reason, exactly as a switch away has always done.
+test("a model change to a different provider forgets the capture and threshold compaction falls back", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const model = testModel("anthropic-messages", "test", "m", 32_000);
+	const other = testModel("anthropic-messages", "other", "m");
+
+	const outcome = await withCompactionHarness(
+		{
+			model,
+			assistantMessage: assistantMessage(model),
+			sessionLevel: "low",
+			sessionId: "other-provider-session",
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(other);
+			await harness.modelSelectHandler({ type: "model_select", model: other, previousModel: model, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
+});
+
+// A model change to a different model id under the same provider is a different physical model
+// too, so it forgets the capture as a provider change does.
+test("a model change to a different model id forgets the capture and threshold compaction falls back", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const model = testModel("anthropic-messages", "test", "m", 32_000);
+	const other = testModel("anthropic-messages", "test", "m2");
+
+	const outcome = await withCompactionHarness(
+		{
+			model,
+			assistantMessage: assistantMessage(model),
+			sessionLevel: "low",
+			sessionId: "other-model-session",
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(other);
+			await harness.modelSelectHandler({ type: "model_select", model: other, previousModel: model, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
+});
+
+// A move from one Chain role to another forgets, even though the last reply still resolves to the
+// same physical model and no reply on the incoming role exists yet: the incoming role's physical
+// model cannot be established, and the compaction-time same-model check cannot see the move.
+test("a Chain move to a different role forgets the capture and threshold compaction falls back", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const physical = testModel("anthropic-messages", "test", "m", 32_000);
+	const pm = chainModel("pm");
+	const em = chainModel("em");
+
+	const outcome = await withCompactionHarness(
+		{
+			model: pm,
+			assistantMessage: assistantMessage(physical),
+			sessionLevel: "low",
+			sessionId: "chain-move-session",
+			catalog: [pm, em, physical],
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(em);
+			await harness.modelSelectHandler({ type: "model_select", model: em, previousModel: pm, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
+});
+
+// A move from a direct model into a Chain forgets as well, even though the last reply still
+// resolves to the same physical model: that reply belongs to the outgoing direct model, and no
+// reply on the incoming Chain role exists yet, so the incoming physical model cannot be
+// established from it.
+test("a move from a direct model into a Chain forgets the capture and threshold compaction falls back", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const physical = testModel("anthropic-messages", "test", "m", 32_000);
+	const chain = chainModel("pm");
+
+	const outcome = await withCompactionHarness(
+		{
+			model: physical,
+			assistantMessage: assistantMessage(physical),
+			sessionLevel: "low",
+			sessionId: "direct-to-chain-session",
+			catalog: [physical, chain],
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(chain);
+			await harness.modelSelectHandler({ type: "model_select", model: chain, previousModel: physical, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
+});
+
+// A seat switch to another login for the same provider and model id keeps the capture: the
+// physical model is the provider and model id, and those are unchanged across the switch.
+test("a seat switch to another login for the same provider and model id keeps the capture for threshold compaction", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const seatA = testModel("anthropic-messages", "test", "m", 32_000);
+	const seatB = otherSeat(seatA);
+
+	const outcome = await withCompactionHarness(
+		{
+			model: seatA,
+			assistantMessage: assistantMessage(seatA),
+			sessionLevel: "low",
+			sessionId: "direct-seat-switch-session",
+			catalog: [seatA, seatB],
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(seatB);
+			await harness.modelSelectHandler({ type: "model_select", model: seatB, previousModel: seatA, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "cached");
+});
+
+// When no successful reply names a physical model, a model change cannot establish that the
+// physical model is unchanged, so it forgets the capture and falls back. The session's only reply
+// here failed, which resolves to no physical model under the Chain role.
+test("a model change whose physical model cannot be determined forgets the capture and threshold compaction falls back", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const physical = testModel("anthropic-messages", "test", "m", 32_000);
+	const chain = chainModel("pm");
+	const failedReply = { ...assistantMessage(physical), stopReason: "error" as const, errorMessage: "the request failed" };
+
+	const outcome = await withCompactionHarness(
+		{
+			model: chain,
+			assistantMessage: failedReply,
+			sessionLevel: "low",
+			sessionId: "undeterminable-session",
+			catalog: [chain, physical],
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(chain);
+			await harness.modelSelectHandler({ type: "model_select", model: chain, previousModel: chain, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
+});
+
+// The claude-bridge capture follows the same rule through its captured model: a seat switch under
+// the same provider and model id keeps it, and threshold compaction takes the bridge fork path.
+test("a claude-bridge seat switch under the same physical model keeps its capture for threshold compaction", async () => {
+	const seatA = bridgeModel();
+	const seatB = otherSeat(seatA);
+	const finalMessage = assistantMessage(bridgeModel(), "high");
+
+	const outcome = await withCompactionHarness(
+		{
+			model: seatA,
+			assistantMessage: finalMessage,
+			sessionLevel: "off",
+			sessionId: "bridge-seat-switch-session",
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.messageStartHandler({ type: "message_start", message: assistantMessage(seatA) }, harness.ctx);
+			await harness.messageEndHandler({ type: "message_end", message: finalMessage }, harness.ctx);
+			harness.setModel(seatB);
+			await harness.modelSelectHandler({ type: "model_select", model: seatB, previousModel: seatA, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+	assert.equal(outcome.reasoning, "high");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "cached");
+	assert.equal(record.request?.bridgeFork, true);
+});
+
+// The claude-bridge capture is forgotten on a model change to a different physical model, exactly
+// as a payload capture is: threshold compaction falls back with the no-request reason.
+test("a claude-bridge model change to a different model forgets its capture and threshold compaction falls back", async () => {
+	const model = bridgeModel();
+	const other = bridgeModel("claude-opus-5-5");
+	const finalMessage = assistantMessage(bridgeModel(), "high");
+
+	const outcome = await withCompactionHarness(
+		{
+			model,
+			assistantMessage: finalMessage,
+			sessionLevel: "off",
+			sessionId: "bridge-model-change-session",
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.messageStartHandler({ type: "message_start", message: assistantMessage(model) }, harness.ctx);
+			await harness.messageEndHandler({ type: "message_end", message: finalMessage }, harness.ctx);
+			harness.setModel(other);
+			await harness.modelSelectHandler({ type: "model_select", model: other, previousModel: model, source: "set" }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "no request since the session started or compacted, or since the model or branch changed");
+});
+
+// Keeping the capture keeps its pending transcript too: a request that arrives after the seat
+// switch, with no fresh context event, still captures from the transcript held across the switch.
+test("the pending transcript survives a seat switch under the same physical model", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const seatA = testModel("anthropic-messages", "test", "m", 32_000);
+	const seatB = otherSeat(seatA);
+
+	const outcome = await withCompactionHarness(
+		{
+			model: seatA,
+			assistantMessage: assistantMessage(seatA),
+			sessionLevel: "low",
+			sessionId: "pending-seat-switch-session",
+			catalog: [seatA, seatB],
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			harness.setModel(seatB);
+			await harness.modelSelectHandler({ type: "model_select", model: seatB, previousModel: seatA, source: "set" }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+
+			return harness.compact();
+		},
+	);
+
+	assert.ok(outcome.compacted, "the cached path compacts instead of falling back to Pi");
+});
+
+// The countdown timer is part of what forgetting stops. An unchanged seat switch leaves it
+// running on the same cache state, so the footer status is never cleared across the switch.
+test("the countdown keeps running after a seat switch under the same physical model", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const seatA = testModel("anthropic-messages", "test", "m", 32_000);
+	const seatB = otherSeat(seatA);
+
+	await withCompactionHarness(
+		{
+			model: seatA,
+			assistantMessage: assistantMessage(seatA),
+			sessionLevel: "low",
+			sessionId: "countdown-seat-switch-session",
+			hasUI: true,
+			catalog: [seatA, seatB],
+		},
+		async (harness) => {
+			await harness.sessionStartHandler({ type: "session_start", reason: "startup" }, harness.ctx);
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+
+			const shownBeforeSwitch = harness.statuses.length;
+
+			assert.ok(shownBeforeSwitch > 0, "the countdown is showing before the switch");
+			harness.setModel(seatB);
+			await harness.modelSelectHandler({ type: "model_select", model: seatB, previousModel: seatA, source: "set" }, harness.ctx);
+
+			assert.ok(harness.statuses.slice(shownBeforeSwitch).every((status) => status !== undefined), "the countdown status was not cleared by the switch");
+		},
+	);
+});
+
+// Keeping a capture across a seat switch does not weaken the checks it still has to pass: when the
+// selected model at compaction time is a different physical model, threshold compaction still
+// falls back, with the same-model reason rather than the no-request reason.
+test("a kept capture still falls back when the selected model differs at threshold compaction", async () => {
+	const userTurn = { role: "user", content: [{ type: "text", text: "hi" }] };
+	const seatA = testModel("anthropic-messages", "test", "m", 32_000);
+	const seatB = otherSeat(seatA);
+	const other = testModel("anthropic-messages", "other", "m");
+
+	const outcome = await withCompactionHarness(
+		{
+			model: seatA,
+			assistantMessage: assistantMessage(seatA),
+			sessionLevel: "low",
+			sessionId: "kept-capture-other-model-session",
+			catalog: [seatA, seatB, other],
+			onSummaryRequest: (streamOptions, streamModel) => {
+				void streamOptions?.onPayload?.({ model: "m", messages: [userTurn, { role: "user", content: "summarize the above" }] }, streamModel);
+			},
+		},
+		async (harness) => {
+			await harness.contextHandler({ type: "context_with_system", messages: [harness.userMessage] }, harness.ctx);
+			await harness.beforeProviderRequestHandler({ type: "before_provider_request", payload: { model: "m", messages: [userTurn] } }, harness.ctx);
+			harness.setModel(seatB);
+			await harness.modelSelectHandler({ type: "model_select", model: seatB, previousModel: seatA, source: "set" }, harness.ctx);
+			harness.setModel(other);
+
+			return harness.compact();
+		},
+	);
+
+	assert.equal(outcome.compacted, false, "threshold compaction falls back to Pi");
+	const record = outcome.records[0];
+
+	assert.ok(record && record.event === "compact");
+	assert.equal(record.outcome, "fallback");
+	assert.equal(record.reason, "the model changed since the last request");
 });
