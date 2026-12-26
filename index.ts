@@ -42,6 +42,42 @@ interface CachedPath {
 	cache: CacheState;
 }
 
+const BEFORE_MODEL_CHANGE_CHANNEL = "cached-compaction:before-model-change";
+
+interface ModelRef {
+	provider: string;
+	id: string;
+}
+
+interface BeforeModelChangeResult {
+	compacted: boolean;
+	reason?: string;
+}
+
+interface BeforeModelChangeEvent {
+	sessionId: string;
+	from: ModelRef;
+	to: ModelRef;
+	waitFor: (promise: Promise<BeforeModelChangeResult>) => void;
+}
+
+function isModelRef(value: unknown): value is ModelRef {
+	return isPlainObject(value) && typeof value.provider === "string" && value.provider.length > 0 && typeof value.id === "string" && value.id.length > 0;
+}
+
+function isBeforeModelChangeEvent(value: unknown): value is BeforeModelChangeEvent {
+	return (
+		isPlainObject(value) &&
+		typeof value.sessionId === "string" &&
+		value.sessionId.length > 0 &&
+		isModelRef(value.from) &&
+		isModelRef(value.to) &&
+		typeof value.waitFor === "function"
+	);
+}
+
+type CompactionDecision = { compact: true; contextTokens: number } | { compact: false; reason: string; contextTokens?: number };
+
 function isChatModel(model: Model<Api> | undefined): model is Model<Api>;
 function isChatModel(model: unknown): model is Model<Api>;
 function isChatModel(model: unknown): model is Model<Api> {
@@ -282,6 +318,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	let sessionEnded = false;
 	let ticker: ReturnType<typeof setInterval> | undefined;
 	let expiryCompaction = false;
+	// The latest live context this instance was handed, kept for the event bus listener below:
+	// pi.events handlers receive no context, so without it the add-on could not compact on the
+	// context a sender's event belongs to. Cleared when this instance's session ends.
+	let liveCtx: ExtensionContext | undefined;
 	let compactionTrigger: Trigger | undefined;
 	let decision: Extract<TraceRecord, { event: "compact" }> | undefined;
 	let traceError: string | undefined;
@@ -376,35 +416,129 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		stopTimer(ctx);
 	};
 
-	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number) => {
-		if (!config.compactBeforeExpiry) {return;}
-
-		const secondsLeft = Math.ceil(remainingMs / 1000);
+	// Whether a conversation is worth compacting now, decided once for both the timer that compacts
+	// before the prompt cache expires and an add-on announcing a model change. Both need Pi's
+	// Auto-compact on, Pi idle with no queued message, a known context size, and at least
+	// minContextTokens. The timer also needs a usable cached path; before a move it does not,
+	// because the model gone to has nothing cached either way and Pi's own compaction is the fallback.
+	const decideCompaction = (ctx: ExtensionContext, { requireCachedPath }: { requireCachedPath: boolean }): CompactionDecision => {
 		const contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
-		const skip = (reason: string) => trace(ctx, { event: "expiry", action: "skip", reason, secondsLeft, contextTokens });
 		let compactionOn: boolean;
 
 		try {
 			compactionOn = readAutoCompactionOn(ctx);
 		} catch (error) {
-			return skip(`Pi's settings could not be read: ${error instanceof Error ? error.message : String(error)}`);
+			return { compact: false, contextTokens, reason: `Pi's settings could not be read: ${error instanceof Error ? error.message : String(error)}` };
 		}
 
-		if (!compactionOn) {return skip("automatic compaction is off in Pi's settings");}
+		if (!compactionOn) {return { compact: false, contextTokens, reason: "automatic compaction is off in Pi's settings" };}
 
-		if (!ctx.isIdle() || ctx.hasPendingMessages()) {return skip("Pi is busy or has queued messages");}
+		if (!ctx.isIdle() || ctx.hasPendingMessages()) {return { compact: false, contextTokens, reason: "Pi is busy or has queued messages" };}
 
-		if (contextTokens === undefined) {return skip("the context size is unknown");}
+		if (contextTokens === undefined) {return { compact: false, contextTokens, reason: "the context size is unknown" };}
 
 		if (contextTokens < config.minContextTokens) {
-			return skip(`the context holds ${formatTokens(contextTokens)} tokens, under minContextTokens (${formatTokens(config.minContextTokens)})`);
+			return { compact: false, contextTokens, reason: `the context holds ${formatTokens(contextTokens)} tokens, under minContextTokens (${formatTokens(config.minContextTokens)})` };
 		}
 
-		const branch = ctx.sessionManager.getBranch();
-		const selected = effectiveModel(ctx, branch);
-		const check = checkCachedPath(branch, isChatModel(selected) ? selected : undefined);
+		if (requireCachedPath) {
+			const branch = ctx.sessionManager.getBranch();
+			const selected = effectiveModel(ctx, branch);
+			const check = checkCachedPath(branch, isChatModel(selected) ? selected : undefined);
 
-		if ("reason" in check) {return skip(check.reason);}
+			if ("reason" in check) {return { compact: false, contextTokens, reason: check.reason };}
+		}
+
+		return { compact: true, contextTokens };
+	};
+
+	// After a failed compaction the countdown resumes, without a second attempt at expiry.
+	const resumeCountdown = (ctx: ExtensionContext) => {
+		try {
+			if (ctx.isIdle()) {startTimer(ctx, false);}
+		} catch (error) {
+			if (!endSessionIfStale(error)) {throw error;}
+
+			stopTimer();
+		}
+	};
+
+	// The promise handed to a sender that is about to change the model. It never rejects: every
+	// failure, including the sender cancelling the compaction with ctx.abort() at its own time
+	// limit, resolves not compacted with the reason in plain words. ctx.compact's onComplete
+	// fires only after Pi has put the compaction entry in the session, so compacted: true is
+	// resolved no earlier than the entry exists.
+	const compactForModelChange = (ctx: ExtensionContext, from: ModelRef, to: ModelRef): Promise<BeforeModelChangeResult> =>
+		new Promise<BeforeModelChangeResult>((resolve) => {
+			const fromLabel = `${from.provider}/${from.id}`;
+			const toLabel = `${to.provider}/${to.id}`;
+
+			const skip = (reason: string, contextTokens?: number) => {
+				trace(ctx, { event: "before-model-change", action: "skip", reason, contextTokens, from: fromLabel, to: toLabel });
+				resolve({ compacted: false, reason });
+			};
+
+			try {
+				if (from.provider === to.provider && from.id === to.id) {
+					skip("the model is not changing", ctx.getContextUsage()?.tokens ?? undefined);
+
+					return;
+				}
+
+				const verdict = decideCompaction(ctx, { requireCachedPath: false });
+
+				if (!verdict.compact) {
+					skip(verdict.reason, verdict.contextTokens);
+
+					return;
+				}
+
+				trace(ctx, { event: "before-model-change", action: "compact", contextTokens: verdict.contextTokens, from: fromLabel, to: toLabel });
+				// Set the trigger before compact(), not in session_before_compact: Pi can refuse
+				// this compaction before that event (for example when nothing sits outside the
+				// kept recent part to summarize), and the failed handler reads this value.
+				// Without it, that refusal would be logged as a person's own /compact.
+				compactionTrigger = "before-model-change";
+				stopTimer(ctx);
+				ctx.compact({
+					onComplete: () => {
+						resolve({ compacted: true });
+					},
+					onError: (error) => {
+						compactionTrigger = undefined;
+						const message = error instanceof Error ? error.message : String(error);
+						const reason = /cancel|abort/i.test(message) ? "the compaction was cancelled" : `the compaction failed: ${message}`;
+
+						resolve({ compacted: false, reason });
+
+						if (!sessionEnded) {resumeCountdown(ctx);}
+					},
+				});
+			} catch (error) {
+				// A synchronous throw here means no result or failed handler will clear the trigger.
+				compactionTrigger = undefined;
+
+				if (endSessionIfStale(error)) {
+					resolve({ compacted: false, reason: "the session ended before the compaction could start" });
+				} else {
+					resolve({ compacted: false, reason: `the compaction could not start: ${error instanceof Error ? error.message : String(error)}` });
+				}
+			}
+		});
+
+	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number) => {
+		if (!config.compactBeforeExpiry) {return;}
+
+		const secondsLeft = Math.ceil(remainingMs / 1000);
+		const verdict = decideCompaction(ctx, { requireCachedPath: true });
+
+		if (!verdict.compact) {
+			trace(ctx, { event: "expiry", action: "skip", reason: verdict.reason, secondsLeft, contextTokens: verdict.contextTokens });
+
+			return;
+		}
+
+		const { contextTokens } = verdict;
 
 		trace(ctx, { event: "expiry", action: "compact", secondsLeft, contextTokens });
 		expiryCompaction = true;
@@ -427,14 +561,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				if (sessionEnded) {return;}
 
 				expiryCompaction = false;
-
-				try {
-					if (ctx.isIdle()) {startTimer(ctx, false);}
-				} catch (error) {
-					if (!endSessionIfStale(error)) {throw error;}
-
-					stopTimer();
-				}
+				resumeCountdown(ctx);
 			},
 		});
 	};
@@ -590,11 +717,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		if (sessionEnded) {return;}
 
+		liveCtx = ctx;
 		retention = sessionRetention(config.cacheRetention === "long", ctx.hasUI);
 		startTimer(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => stopTimer(ctx));
-	pi.on("agent_settled", (_event, ctx) => startTimer(ctx));
+	pi.on("agent_settled", (_event, ctx) => {
+		liveCtx = ctx;
+		startTimer(ctx);
+	});
 	pi.on("session_compact", (event, ctx) => {
 		const entry = event.compactionEntry;
 
@@ -649,7 +780,36 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	// as the session ends, and the timer must stop without touching it.
 	pi.on("session_shutdown", () => {
 		sessionEnded = true;
+		liveCtx = undefined;
 		stopTimer();
+	});
+
+	// Another add-on that is about to change the model announces it here and waits for this
+	// add-on's answer before moving. waitFor is called once, synchronously, before emit
+	// returns, so a sender that hears no call knows nobody is listening and moves at once.
+	// An event for another session, or one lacking the fields, is ignored without a call, so
+	// the instance of the session it names is the only one that can answer. The optional chain
+	// is for the stand-in `pi` in the other test files, which has no event bus.
+	pi.events?.on(BEFORE_MODEL_CHANGE_CHANNEL, (data) => {
+		if (sessionEnded) {return;}
+
+		const ctx = liveCtx;
+
+		if (!ctx || !isBeforeModelChangeEvent(data)) {return;}
+
+		let sessionId: string;
+
+		try {
+			sessionId = ctx.sessionManager.getSessionId();
+		} catch (error) {
+			if (!endSessionIfStale(error)) {throw error;}
+
+			return;
+		}
+
+		if (data.sessionId !== sessionId) {return;}
+
+		data.waitFor(compactForModelChange(ctx, data.from, data.to));
 	});
 
 	const checkCachedPath = (entries: Array<SessionEntry>, model: Model<Api> | undefined): CachedPath | { reason: string } => {
@@ -684,7 +844,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	pi.on("session_before_compact", async (event, ctx) => {
 		const fromExpiry = expiryCompaction;
-		const trigger: Trigger = fromExpiry ? "expiry" : event.reason;
+		// compactForModelChange has already named its trigger; Pi's reason for it says "manual".
+		const trigger: Trigger = fromExpiry ? "expiry" : compactionTrigger === "before-model-change" ? compactionTrigger : event.reason;
 		compactionTrigger = trigger;
 		const { preparation } = event;
 
