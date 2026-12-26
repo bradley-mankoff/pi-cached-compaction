@@ -421,7 +421,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	// Auto-compact on, Pi idle with no queued message, a known context size, and at least
 	// minContextTokens. The timer also needs a usable cached path; before a move it does not,
 	// because the model gone to has nothing cached either way and Pi's own compaction is the fallback.
-	const decideCompaction = (ctx: ExtensionContext, requireCachedPath: boolean): CompactionDecision => {
+	const decideCompaction = (ctx: ExtensionContext, { requireCachedPath }: { requireCachedPath: boolean }): CompactionDecision => {
 		const contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
 		let compactionOn: boolean;
 
@@ -485,15 +485,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 					return;
 				}
 
-				const decision = decideCompaction(ctx, false);
+				const verdict = decideCompaction(ctx, { requireCachedPath: false });
 
-				if (!decision.compact) {
-					skip(decision.reason, decision.contextTokens);
+				if (!verdict.compact) {
+					skip(verdict.reason, verdict.contextTokens);
 
 					return;
 				}
 
-				trace(ctx, { event: "before-model-change", action: "compact", contextTokens: decision.contextTokens, from: fromLabel, to: toLabel });
+				trace(ctx, { event: "before-model-change", action: "compact", contextTokens: verdict.contextTokens, from: fromLabel, to: toLabel });
 				// Set the trigger before compact(), not in session_before_compact: Pi can refuse
 				// this compaction before that event (for example when nothing sits outside the
 				// kept recent part to summarize), and the failed handler reads this value.
@@ -530,15 +530,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (!config.compactBeforeExpiry) {return;}
 
 		const secondsLeft = Math.ceil(remainingMs / 1000);
-		const decision = decideCompaction(ctx, true);
+		const verdict = decideCompaction(ctx, { requireCachedPath: true });
 
-		if (!decision.compact) {
-			trace(ctx, { event: "expiry", action: "skip", reason: decision.reason, secondsLeft, contextTokens: decision.contextTokens });
+		if (!verdict.compact) {
+			trace(ctx, { event: "expiry", action: "skip", reason: verdict.reason, secondsLeft, contextTokens: verdict.contextTokens });
 
 			return;
 		}
 
-		const contextTokens = decision.contextTokens;
+		const { contextTokens } = verdict;
 
 		trace(ctx, { event: "expiry", action: "compact", secondsLeft, contextTokens });
 		expiryCompaction = true;

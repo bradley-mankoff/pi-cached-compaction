@@ -62,19 +62,7 @@ function messageText(message: Message): string {
 
 	if (!Array.isArray(message.content)) {return message.content;}
 
-	return message.content
-		.map((block) => {
-			if (block.type === "text") {return block.text;}
-
-			if (block.type === "thinking") {return block.thinking;}
-
-			if (block.type === "toolCall") {return `[tool call: ${block.name} ${JSON.stringify(block.arguments)}]`;}
-
-			if (block.type === "image") {return "[image]";}
-
-			return "";
-		})
-		.join("\n");
+	return message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
 }
 
 function zeroUsage() {
@@ -227,15 +215,14 @@ function senderRecord(): SenderRecord {
 interface SenderEvent {
 	sessionId: string;
 	from: ModelRef;
-	to?: ModelRef;
+	to: ModelRef | undefined;
 	waitFor: (promise: Promise<BeforeModelChangeResult>) => void;
 }
 
 interface SenderOptions {
-	to: ModelRef;
+	to: ModelRef | undefined;
 	timeoutMs?: number;
 	sessionId?: (ctx: ExtensionContext) => string;
-	omitTo?: boolean;
 }
 
 // The sender add-on made for the test. It follows the README's example sender: emit the event
@@ -256,6 +243,7 @@ function senderExtension(record: SenderRecord, options: SenderOptions) {
 				const event: SenderEvent = {
 					sessionId: options.sessionId?.(ctx) ?? ctx.sessionManager.getSessionId(),
 					from: { provider: ctx.model.provider, id: ctx.model.id },
+					to: options.to,
 					waitFor: (promise) => {
 						record.waitForCalls++;
 						waiting = promise;
@@ -266,8 +254,6 @@ function senderExtension(record: SenderRecord, options: SenderOptions) {
 						});
 					},
 				};
-
-				if (!options.omitTo) {event.to = options.to;}
 
 				pi.events.emit(CHANNEL, event);
 
@@ -549,7 +535,7 @@ test("an event for another session is ignored and the sender goes on at once", a
 });
 
 test("an event lacking the to model is ignored and the sender goes on at once", async () => {
-	await withSession({ tokens: 150_000, cached: true, sender: { to: nextModelRef, omitTo: true } }, async (harness) => {
+	await withSession({ tokens: 150_000, cached: true, sender: { to: undefined } }, async (harness) => {
 		harness.record.armed = true;
 		await harness.session.prompt("next step");
 		await awaitOutcome(harness.record);

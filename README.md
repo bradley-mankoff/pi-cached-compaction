@@ -78,7 +78,7 @@ jq -c 'select(.event == "compact") | {at, trigger, outcome, reason, cacheRead: .
 | See the cache now and this session's compactions | `/cached-compaction` |
 | See why a compaction didn't use the cache | expand its card with ctrl+o |
 | Stop compacting before the cache expires | `"compactBeforeExpiry": false` in [Settings](#settings) |
-| Compact before expiry only on bigger sessions | raise `minContextTokens` |
+| Compact before expiry or a model change only on bigger sessions | raise `minContextTokens` |
 | Keep Pi's 5-minute cache and its 1.25× writes on Anthropic | `"cacheRetention": "short"` |
 | Get the countdown for GPT on opencode-go | `/cached-compaction cache-flag` (see [Providers](#providers)) |
 | Get the countdown on another model | declare a lifetime with Pi's `modelOverrides.promptCache` |
@@ -131,7 +131,7 @@ Otherwise the request gets the longer lifetime, written as the candidate's own A
 
 Another add-on that is about to change the model can ask this add-on to compact the conversation first, without reading this add-on's settings or knowing its size rule. Before it moves, the other add-on emits `cached-compaction:before-model-change` on pi's event bus (`pi.events`) with the session id, the model being left and the model being gone to — each a real model's `{ provider, id }` — and a `waitFor` it expects to be called with a promise. This add-on calls `waitFor` once, before the emit returns, with a promise of `{ compacted: boolean, reason?: string }` that never rejects; `compacted: true` resolves only after the compaction entry is in the session. If `waitFor` was not called by the time the emit returns, nobody is listening and the other add-on moves at once.
 
-The decision is the same one as before the cache expires — Pi's Auto-compact on, Pi idle with nothing queued, a known context size, and at least `minContextTokens` — except that `compactBeforeExpiry` and a usable prompt cache are not required: with no usable cache the compaction falls back to Pi's own, because the new model has nothing cached either way. An event for another session, or one lacking these fields, is ignored. The other add-on sets its own time limit and moves when it runs out; this example waits at most five minutes and cancels the compaction with `ctx.abort()` when the limit runs out. Pass the model being left as `from`, and do not read it from `ctx.model`: under a Chain that is the Chain's virtual model, and the event needs the real one:
+The decision is the one made [before the cache expires](#compacting-before-the-cache-expires), except that `compactBeforeExpiry` and a usable prompt cache are not required: with no usable cache the compaction falls back to Pi's own, because the new model has nothing cached either way. An event for another session, or one lacking these fields, is ignored. The other add-on sets its own time limit and moves when it runs out; this example waits at most five minutes and cancels the compaction with `ctx.abort()` when the limit runs out. Pass the model being left as `from`, and do not read it from `ctx.model`: under a Chain that is the Chain's virtual model, and the event needs the real one:
 
 ```ts
 async function compactBeforeModelChange(pi, ctx, from, to, timeoutMs = 5 * 60 * 1000) {
@@ -157,7 +157,7 @@ async function compactBeforeModelChange(pi, ctx, from, to, timeoutMs = 5 * 60 * 
 }
 ```
 
-Call it before changing the model, and change the model whatever it resolves with. The compaction log names a compaction made for a move `compact before model change`, and records a skipped one with its reason.
+Call it before changing the model, and change the model whatever it resolves with. A compaction made for a move has the `trigger` `before-model-change` in the compaction log, `~/.pi/agent/cached-compaction.jsonl`, and the card and `/cached-compaction` label it `compact before model change`. A skipped one is logged with its reason.
 
 ## Providers
 
@@ -226,7 +226,7 @@ Where the two cost about the same, the difference is in what the summary was wri
 
 ## How it works
 
-`/compact`, Pi's automatic compaction, and compacting before expiry all go through the same checks. The cached path is taken only when all four hold:
+`/compact`, Pi's automatic compaction, compacting before expiry, and compacting before a model change all go through the same checks. The cached path is taken only when all four hold:
 
 1. Same model as the last request, and the conversation only grew since then. New messages and extension notices are fine. Edits, `/tree`, a switch to a different physical model, or a context overflow are not. A Chain seat switch under the same physical model keeps the captured request, and every check below still decides whether it may be reused.
 2. The last request used the cache, and the cache hasn't expired.
