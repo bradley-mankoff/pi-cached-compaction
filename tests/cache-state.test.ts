@@ -180,9 +180,10 @@ test("every Codex seat model compacts at 29 minutes", () => {
 	const cached = [reply("a", 1000, { cacheRead: 500 })];
 
 	assert.deepEqual(lifetime({ provider: "openai-codex", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
-	assert.deepEqual(lifetime({ provider: "codex-b", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
 	assert.deepEqual(lifetime({ provider: "codex-a", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
+	assert.deepEqual(lifetime({ provider: "codex-any-name", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" });
 	assert.deepEqual(lifetime({ provider: "openai-codex", id: "some-future-model", api: "openai-responses" } as Model<Api>, cached), { ms: 1_760_000, source: "measured for this fork" }, "the wildcard covers models the catalog adds later");
+	assert.equal(lifetime({ provider: "codexless", id: "gpt-6.1-sol", api: "openai-responses" } as Model<Api>, cached)?.source === "measured for this fork", false, "a login that only begins alike is not one of them");
 });
 
 test("claude-bridge compacts at 58 minutes on the long tier and keeps a reported 5-minute cache", () => {

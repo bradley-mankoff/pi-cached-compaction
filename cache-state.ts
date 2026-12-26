@@ -20,6 +20,7 @@ const BUILTIN_SOURCE = "measured for this fork";
 const BUILTIN_LEAD_SECONDS = 20;
 
 interface BuiltinRule {
+	/** Login names; one that ends in * stands for every login whose name begins so. */
 	providers: ReadonlyArray<string>;
 	models: ReadonlyArray<string> | "*";
 	compactAfterMinutes: number;
@@ -40,7 +41,8 @@ const BUILTIN_RULES: ReadonlyArray<BuiltinRule> = [
 		tiers: ["short", "long"],
 	},
 	{
-		providers: ["openai-codex", "codex-b", "codex-a"],
+		// Pi's own ChatGPT login, and every one a person adds as codex-<name>.
+		providers: ["openai-codex", "codex-*"],
 		models: "*",
 		compactAfterMinutes: 29,
 		tiers: ["short", "long"],
@@ -48,9 +50,13 @@ const BUILTIN_RULES: ReadonlyArray<BuiltinRule> = [
 	{ providers: ["claude-bridge"], models: "*", compactAfterMinutes: 58, tiers: ["long"] },
 ];
 
+function namesLogin(rule: BuiltinRule, login: string): boolean {
+	return rule.providers.some((name) => (name.endsWith("*") ? login.startsWith(name.slice(0, -1)) : login === name));
+}
+
 function builtinLifetimeSeconds(model: Model<Api>, tier: "short" | "long"): number | undefined {
 	for (const rule of BUILTIN_RULES) {
-		if (!rule.providers.includes(model.provider) || !rule.tiers.includes(tier)) {continue;}
+		if (!namesLogin(rule, model.provider) || !rule.tiers.includes(tier)) {continue;}
 
 		if (rule.models !== "*" && !rule.models.includes(model.id)) {continue;}
 
