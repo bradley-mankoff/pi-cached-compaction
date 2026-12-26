@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- **Compacting before a model change** — Another add-on that is about to change the model can have the conversation compacted first, by emitting `cached-compaction:before-model-change` on pi's event bus and waiting for the answer. It needs neither this add-on's settings nor its size rule, and `compactBeforeExpiry` and a usable prompt cache are not required. See [Compacting before a model change](README.md#compacting-before-a-model-change) for the contract and an example sender.
 - **Countdown on the folder line** — The cache countdown now draws at the right end of the footer's first line, opposite the model name on the line below, instead of on a line of its own under the token stats. When Pi's automatic compaction is off, that slot reads `auto-compact off` in the warning colour instead of counting down to a compaction that will not run.
 - **Elapsed countdown** — Set `countdown: "elapsed"` to show how long the session has been idle against the cache's lifetime, `⏱ 12m/29m`, in whole minutes, instead of the time left. The default stays `"remaining"`.
 

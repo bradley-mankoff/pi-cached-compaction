@@ -19,7 +19,7 @@ export function tracePathLabel(): string {
 
 const MAX_TRACE_BYTES = 5_000_000;
 
-export type Trigger = "manual" | "threshold" | "overflow" | "expiry";
+export type Trigger = "manual" | "threshold" | "overflow" | "expiry" | "before-model-change";
 
 export interface TraceUsage {
 	input: number;
@@ -71,11 +71,20 @@ export interface ExpiryTrace {
 	contextTokens?: number;
 }
 
-export type TraceEvent = CompactTrace | ResultTrace | FailedTrace | ExpiryTrace;
+export interface BeforeModelChangeTrace {
+	event: "before-model-change";
+	action: "compact" | "skip";
+	reason?: string;
+	contextTokens?: number;
+	from: string;
+	to: string;
+}
+
+export type TraceEvent = CompactTrace | ResultTrace | FailedTrace | ExpiryTrace | BeforeModelChangeTrace;
 
 export type TraceRecord = TraceEvent & { at: string; session: string };
 
-const TRACE_EVENTS = new Set<string>(["compact", "result", "failed", "expiry"] satisfies Array<TraceEvent["event"]>);
+const TRACE_EVENTS = new Set<string>(["compact", "result", "failed", "expiry", "before-model-change"] satisfies Array<TraceEvent["event"]>);
 
 function isErrnoException(value: unknown): value is NodeJS.ErrnoException {
 	return isPlainObject(value) && typeof value.code === "string";
@@ -130,6 +139,7 @@ const TRIGGER_LABELS: Record<Trigger, string> = {
 	threshold: "auto-compaction",
 	overflow: "overflow recovery",
 	expiry: "compact before expiry",
+	"before-model-change": "compact before model change",
 };
 
 function cacheShare(usage: TraceUsage): string {
@@ -226,6 +236,10 @@ export function describeTrace(record: TraceRecord): string {
 			return record.action === "compact"
 				? `${time} cache expires in ${record.secondsLeft}s: compacting ${formatTokens(record.contextTokens ?? 0)} tokens`
 				: `${time} cache expires in ${record.secondsLeft}s: not compacting, ${record.reason}`;
+		case "before-model-change":
+			return record.action === "compact"
+				? `${time} before model change: compacting ${formatTokens(record.contextTokens ?? 0)} tokens`
+				: `${time} before model change: not compacting, ${record.reason}`;
 	}
 }
 

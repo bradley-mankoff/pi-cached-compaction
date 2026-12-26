@@ -91,7 +91,7 @@ Add a `cachedCompaction` key to `~/.pi/agent/settings.json`. Project settings fi
 | Setting | Default | What it does |
 |---|---|---|
 | `compactBeforeExpiry` | `true` | compact 20 s before the cache expires, when idle |
-| `minContextTokens` | `140000` | the smallest context worth compacting before expiry |
+| `minContextTokens` | `140000` | the smallest context worth compacting before expiry or before a model change |
 | `countdown` | `"remaining"` | `"elapsed"` shows idle time over the cache lifetime, `⏱ 12m/29m`, instead of the time left |
 | `cacheRetention` | `"long"` | give interactive sessions the longer cache lifetime (2× writes on Anthropic and Kimi); `"short"` keeps Pi's default |
 
@@ -126,6 +126,38 @@ A request keeps Pi's 5-minute payload when no candidate is found, when the candi
 - **An id whose entries disagree on the longer cache**, such as `opencode-go/deepseek-v4.1-flash`, which one host serves with the longer cache and another opts out of. Its countdown is unaffected, because this fork's measured compaction time for it is 29 minutes on both tiers.
 
 Otherwise the request gets the longer lifetime, written as the candidate's own API writes it, so a Claude request under a Chain still sends Anthropic's 1-hour markers even though Radius serves the same id as `pi-messages`.
+
+## Compacting before a model change
+
+Another add-on that is about to change the model can ask this add-on to compact the conversation first, without reading this add-on's settings or knowing its size rule. Before it moves, the other add-on emits `cached-compaction:before-model-change` on pi's event bus (`pi.events`) with the session id, the model being left and the model being gone to — each a real model's `{ provider, id }` — and a `waitFor` it expects to be called with a promise. This add-on calls `waitFor` once, before the emit returns, with a promise of `{ compacted: boolean, reason?: string }` that never rejects; `compacted: true` resolves only after the compaction entry is in the session. If `waitFor` was not called by the time the emit returns, nobody is listening and the other add-on moves at once.
+
+The decision is the same one as before the cache expires — Pi's Auto-compact on, Pi idle with nothing queued, a known context size, and at least `minContextTokens` — except that `compactBeforeExpiry` and a usable prompt cache are not required: with no usable cache the compaction falls back to Pi's own, because the new model has nothing cached either way. An event for another session, or one lacking these fields, is ignored. The other add-on sets its own time limit and moves when it runs out; this example waits at most five minutes and cancels the compaction with `ctx.abort()` when the limit runs out. Pass the model being left as `from`, and do not read it from `ctx.model`: under a Chain that is the Chain's virtual model, and the event needs the real one:
+
+```ts
+async function compactBeforeModelChange(pi, ctx, from, to, timeoutMs = 5 * 60 * 1000) {
+	let waiting;
+	pi.events.emit("cached-compaction:before-model-change", {
+		sessionId: ctx.sessionManager.getSessionId(),
+		from,
+		to,
+		waitFor: (promise) => { waiting = promise; },
+	});
+	if (!waiting) {return undefined;} // pi-cached-compaction not loaded: move at once
+
+	let timer;
+	const timedOut = new Promise((resolve) => {
+		timer = setTimeout(() => { ctx.abort(); resolve(undefined); }, timeoutMs);
+	});
+
+	try {
+		return await Promise.race([waiting, timedOut]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+```
+
+Call it before changing the model, and change the model whatever it resolves with. The compaction log names a compaction made for a move `compact before model change`, and records a skipped one with its reason.
 
 ## Providers
 
